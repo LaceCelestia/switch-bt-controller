@@ -1,6 +1,6 @@
 # switch-bt-controller
 
-Windows の PC を、Bluetooth 接続の **Pro Controller** として Nintendo Switch に認識させ、
+Windows の PC を、Bluetooth 接続の **Pro Controller** または **Joy-Con (L) / (R)** として Nintendo Switch に認識させ、
 コマンドラインからボタンやスティックを操作するツールです。Rust 製で、Windows でネイティブに動きます。
 
 Linux 用の [joycontrol](https://github.com/mart1nro/joycontrol) / [NXBT](https://github.com/Brikwerk/nxbt)
@@ -85,6 +85,25 @@ switch-bt-controller
 
 ドングルが複数ある場合は `--device 0BDA:8771` のように USB ID で指定してください。
 
+### Joy-Con として使う
+
+`--controller` で種類を選びます (省略時は Pro Controller)。
+
+```
+switch-bt-controller pair --controller joycon-l
+switch-bt-controller pair --controller joycon-r
+```
+
+- 「持ちかた/順番を変える」画面で認識されたら、`sl sr` (SL+SR の同時押し) で横持ちの 1 本として登録されます。
+  横持ちではボタンの役割が 90 度回ります。A にあたるのは Joy-Con (L) では `down`、Joy-Con (R) では `x` です。
+- Joy-Con (L) で使えるボタン: `up` `down` `left` `right` `l` `zl` `sl` `sr` `minus` `capture` `lstick`
+- Joy-Con (R) で使えるボタン: `a` `b` `x` `y` `r` `zr` `sl` `sr` `plus` `home` `rstick`
+- スティックは 1 本なので `stick up` のように左右の指定を省略できます。
+- ペアリング情報とログは種類ごとに別ファイルです (`pairing-joycon-l.txt`、`switch-bt-controller-joycon-l.log` など)。
+- Switch はドングルのアドレスでコントローラーを覚えます。同じドングルで種類を切り替えるときは、その種類で `pair` し直してください。
+- L と R を 2 本 1 組で使うには、ドングルを 2 個用意して `--device` で分け、2 つ同時に起動します。
+  登録画面では左で `hold l`、右で `hold r` として同時押しにします。
+
 ### 操作コマンド
 
 接続後、プロンプトに 1 行ずつ入力します。`;` で区切ると 1 行に複数書けます。
@@ -93,6 +112,7 @@ switch-bt-controller
 | --- | --- |
 | `a` `b` `x` `y` `l` `r` `zl` `zr` | ボタンを短く (0.1 秒) 押す |
 | `plus` `minus` `home` `capture` `lstick` `rstick` | 同上 (`+` `-` も可) |
+| `sl` `sr` | Joy-Con の SL / SR (Joy-Con のときだけ) |
 | `up` `down` `left` `right` | 十字ボタン |
 | `l r` | 複数並べると同時押し |
 | `a 2000ms` | 末尾に時間を付けるとその間押し続ける |
@@ -117,6 +137,7 @@ type examples\sample.txt | switch-bt-controller
 ### オプション
 
 ```
+--controller 種類     pro (既定) / joycon-l / joycon-r
 --device VID:PID      使うドングルを指定
 --fw PATH             Realtek 用ファームウェアのパス
 --fw-config PATH      Realtek 用設定ファイルのパス
@@ -142,7 +163,7 @@ type examples\sample.txt | switch-bt-controller
 ## 制限事項
 
 - 実機未検証です (上記)。
-- エミュレートするのは Pro Controller 1 台です。
+- 1 プロセスでエミュレートするのは 1 台です (Pro Controller か Joy-Con 1 本)。
 - ジャイロ (6 軸センサー) は静止状態の固定値を返します。モーション操作はできません。
 - 振動、NFC (amiibo)、IR カメラには対応していません。
 - Switch 2 では確認していません。
@@ -156,11 +177,11 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 | ファイル | 内容 |
 | --- | --- |
 | `src/usb.rs` | [nusb](https://crates.io/crates/nusb) による HCI over USB トランスポート (コマンド=control、イベント=interrupt、ACL=bulk) |
-| `src/setup.rs` | ドングルの初期化。デバイス名 `Pro Controller`、デバイスクラス `0x002508` (ゲームパッド) に設定 |
+| `src/setup.rs` | ドングルの初期化。デバイス名 (`Pro Controller` / `Joy-Con (L)` / `Joy-Con (R)`) とデバイスクラス `0x002508` (ゲームパッド) を設定 |
 | `src/realtek.rs` | RTL8761B のファームウェアパッチ読み込み (Linux の btrtl と同じ手順) |
 | `src/host.rs` | ACL 接続、SSP (Just Works) ペアリング、L2CAP シグナリング、PSM 1 / 0x11 / 0x13 |
 | `src/sdp.rs` | SDP サーバー (HID レコードと PnP 情報レコード) |
-| `src/procon.rs` | Pro Controller のサブコマンド応答、SPI フラッシュ内容、入力レポート |
+| `src/procon.rs` | コントローラーの種類ごとの違い、サブコマンド応答、SPI フラッシュ内容、入力レポート |
 | `src/console.rs` | 操作コマンドの解釈と実行 |
 | `src/storage.rs` | ペアリング情報の保存 |
 | `src/tests.rs` | 模擬コントローラー + 模擬 Switch を相手にした結合テスト |

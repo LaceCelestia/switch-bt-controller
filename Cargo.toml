@@ -1,8 +1,8 @@
 [package]
 name = "switch-bt-controller"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Windows から Nintendo Switch を Bluetooth の Pro Controller として操作する CLI"
+description = "Windows から Nintendo Switch を Bluetooth の Pro Controller / Joy-Con として操作する CLI"
 
 [dependencies]
 anyhow = "1.0.105"

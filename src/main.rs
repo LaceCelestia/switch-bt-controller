@@ -1,4 +1,4 @@
-//! switch-bt-controller: Windows から Nintendo Switch を Bluetooth の Pro Controller として操作する。
+//! switch-bt-controller: Windows から Nintendo Switch を Bluetooth の Pro Controller / Joy-Con として操作する。
 //!
 //! 専用の USB Bluetooth ドングルを WinUSB 経由で直接叩き (Windows の Bluetooth スタックは使わない)、
 //! HCI / L2CAP / SDP / HID を自前で話す。
@@ -26,11 +26,11 @@ use anyhow::{Result, anyhow, bail};
 
 use host::{Host, HostEvent};
 use msg::{ConsoleMsg, Incoming, Msg};
-use procon::ProCon;
+use procon::{Kind, ProCon};
 use storage::Pairing;
 
 const USAGE: &str = "\
-switch-bt-controller - Switch を Bluetooth の Pro Controller として操作する
+switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con として操作する
 
 使い方:
   switch-bt-controller [コマンド] [オプション]
@@ -43,11 +43,14 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller として操作�
   help      この説明を表示する
 
 オプション:
+  --controller 種類     pro (既定) / joycon-l / joycon-r
   --device VID:PID      使うドングルを指定 (例: 0A12:0001)。1 個だけなら不要
   --fw PATH             Realtek 用ファームウェア (既定: firmware\\rtl8761bu_fw.bin)
   --fw-config PATH      Realtek 用設定ファイル (既定: firmware\\rtl8761bu_config.bin)
-  --pairing-file PATH   ペアリング情報の保存先 (既定: exe と同じ場所の pairing.txt)
-  --log PATH            詳細ログの出力先 (既定: exe と同じ場所の switch-bt-controller.log)
+  --pairing-file PATH   ペアリング情報の保存先 (既定: exe と同じ場所の pairing.txt。
+                        Joy-Con は pairing-joycon-l.txt / pairing-joycon-r.txt)
+  --log PATH            詳細ログの出力先 (既定: exe と同じ場所の switch-bt-controller.log。
+                        Joy-Con は switch-bt-controller-joycon-l.log など)
   --no-log              詳細ログをファイルに書かない
   -v, --verbose         画面にも詳細を表示 (-vv で HCI パケットまで)
 
@@ -64,6 +67,7 @@ enum Cmd {
 
 struct Args {
     cmd: Cmd,
+    kind: Kind,
     device: Option<(u16, u16)>,
     fw: Option<PathBuf>,
     fw_config: Option<PathBuf>,
@@ -76,6 +80,7 @@ struct Args {
 fn parse_args() -> Result<Args> {
     let mut a = Args {
         cmd: Cmd::Auto,
+        kind: Kind::Pro,
         device: None,
         fw: None,
         fw_config: None,
@@ -92,6 +97,12 @@ fn parse_args() -> Result<Args> {
             "connect" | "reconnect" => a.cmd = Cmd::Connect,
             "list" => a.cmd = Cmd::List,
             "help" | "-h" | "--help" | "/?" => a.cmd = Cmd::Help,
+            "--controller" | "-c" => {
+                let v = value("--controller")?;
+                a.kind = Kind::parse(&v).ok_or_else(|| {
+                    anyhow!("--controller は pro / joycon-l / joycon-r のいずれかです: {v}")
+                })?;
+            }
             "--device" | "-d" => {
                 let v = value("--device")?;
                 a.device = Some(usb::parse_vid_pid(&v).ok_or_else(|| {
@@ -182,6 +193,7 @@ enum Mode {
 }
 
 struct App {
+    kind: Kind,
     host: Host,
     procon: ProCon,
     mode: Mode,
@@ -247,7 +259,7 @@ impl App {
                 self.pairing = Some(p);
             }
             HostEvent::HidOpen { .. } => {
-                self.procon = ProCon::new(self.host.info.addr.to_be_bytes());
+                self.procon = ProCon::new(self.kind, self.host.info.addr.to_be_bytes());
                 self.next_report = now;
                 log::info!("HID チャンネルが開きました。Switch の応答を待っています…");
             }
@@ -272,9 +284,16 @@ impl App {
                         "コントローラーとして認識されました{n}。コマンドを入力できます (help で一覧、quit で終了)"
                     );
                     if self.mode == Mode::Pair {
-                        log::info!(
-                            "「持ちかた/順番を変える」画面では、まず `l r` で L+R を押し、`a` で画面を閉じてください"
-                        );
+                        let hint = match self.kind {
+                            Kind::Pro => "まず `l r` で L+R を押し、`a` で画面を閉じてください",
+                            Kind::JoyConL => {
+                                "`sl sr` で SL+SR を押すと横持ちの 1 本として登録されます (横持ちの A は `down`)"
+                            }
+                            Kind::JoyConR => {
+                                "`sl sr` で SL+SR を押すと横持ちの 1 本として登録されます (横持ちの A は `x`)"
+                            }
+                        };
+                        log::info!("「持ちかた/順番を変える」画面では、{hint}");
                     }
                 }
             }
@@ -308,7 +327,7 @@ impl App {
                     self.procon.left_stick,
                     self.procon.right_stick,
                 );
-                self.procon = ProCon::new(self.host.info.addr.to_be_bytes());
+                self.procon = ProCon::new(self.kind, self.host.info.addr.to_be_bytes());
                 (
                     self.procon.buttons,
                     self.procon.left_stick,
@@ -331,8 +350,14 @@ impl App {
         match m {
             ConsoleMsg::Press(b) => self.procon.buttons.insert(b),
             ConsoleMsg::Release(b) => self.procon.buttons.remove(b),
-            ConsoleMsg::Stick { right: false, x, y } => self.procon.left_stick = (x, y),
-            ConsoleMsg::Stick { right: true, x, y } => self.procon.right_stick = (x, y),
+            // 付いていない側のスティックは動かさない (0 のまま送る)
+            ConsoleMsg::Stick { right: false, x, y } if self.kind.has_left_stick() => {
+                self.procon.left_stick = (x, y)
+            }
+            ConsoleMsg::Stick { right: true, x, y } if self.kind.has_right_stick() => {
+                self.procon.right_stick = (x, y)
+            }
+            ConsoleMsg::Stick { .. } => {}
             ConsoleMsg::Status => self.print_status(),
             ConsoleMsg::Quit => return false,
         }
@@ -354,6 +379,7 @@ impl App {
         } else {
             "再接続を試行中".to_string()
         };
+        println!("コントローラー: {}", self.kind.device_name());
         println!("状態: {state}");
         println!("ドングル: {}", self.host.info.addr);
         if let Some(p) = &self.pairing {
@@ -433,12 +459,18 @@ impl App {
 }
 
 fn run(args: Args) -> Result<()> {
+    let kind = args.kind;
     let dirs = setup::default_search_dirs();
     let base = dirs.first().cloned().unwrap_or_else(|| PathBuf::from("."));
+    // Joy-Con はファイル名に種類を入れ、Pro Controller や左右を同時に動かしても混ざらないようにする
+    let suffix = match kind {
+        Kind::Pro => String::new(),
+        _ => format!("-{}", kind.slug()),
+    };
     let log_path = (!args.no_log).then(|| {
         args.log_file
             .clone()
-            .unwrap_or_else(|| base.join("switch-bt-controller.log"))
+            .unwrap_or_else(|| base.join(format!("switch-bt-controller{suffix}.log")))
     });
     let level = match args.verbose {
         0 => log::LevelFilter::Info,
@@ -451,16 +483,21 @@ fn run(args: Args) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let transport = usb::UsbTransport::open(args.device, tx.clone())?;
     let opts = setup::Options {
+        name: kind.device_name(),
         fw: args.fw,
         fw_config: args.fw_config,
         search_dirs: dirs,
     };
     let info = setup::init(&transport, &rx, &opts)?;
-    log::info!("ドングルを初期化しました (アドレス {})", info.addr);
+    log::info!(
+        "ドングルを {} として初期化しました (アドレス {})",
+        kind.device_name(),
+        info.addr
+    );
 
     let pairing_path = args
         .pairing_file
-        .unwrap_or_else(|| base.join("pairing.txt"));
+        .unwrap_or_else(|| base.join(format!("pairing{suffix}.txt")));
     let mut pairing = Pairing::load(&pairing_path);
     if let Some(p) = pairing.as_ref().filter(|p| p.adapter != info.addr) {
         log::warn!(
@@ -476,16 +513,18 @@ fn run(args: Args) -> Result<()> {
     };
 
     let mut host = Host::new(Box::new(transport), info.clone());
+    host.product_id = kind.product_id();
     if let Some(p) = &pairing {
         host.set_link_key(p.switch, p.link_key);
     }
     raise_timer_resolution();
     install_ctrl_handler(tx.clone());
-    console::spawn(tx);
+    console::spawn(tx, kind);
 
     let mut app = App {
         host,
-        procon: ProCon::new(info.addr.to_be_bytes()),
+        kind,
+        procon: ProCon::new(kind, info.addr.to_be_bytes()),
         mode,
         pairing: if mode == Mode::Pair { None } else { pairing },
         pairing_path,

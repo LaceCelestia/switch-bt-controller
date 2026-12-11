@@ -64,7 +64,7 @@ struct Record {
     attrs: Vec<(u16, Vec<u8>)>,
 }
 
-fn records() -> Vec<Record> {
+fn records(product_id: u16) -> Vec<Record> {
     let hid = Record {
         handle: 0x0001_0000,
         uuids: vec![0x1124, 0x0100, 0x0011, 0x1002],
@@ -111,10 +111,10 @@ fn records() -> Vec<Record> {
             (0x0000, u32e(0x0001_0001)),
             (0x0001, seq(&[uuid(0x1200)])),
             (0x0005, seq(&[uuid(0x1002)])),
-            (0x0200, u16e(0x0103)), // DI 仕様バージョン
-            (0x0201, u16e(0x057E)), // Vendor ID: Nintendo
-            (0x0202, u16e(0x2009)), // Product ID: Pro Controller
-            (0x0203, u16e(0x0001)), // Version
+            (0x0200, u16e(0x0103)),     // DI 仕様バージョン
+            (0x0201, u16e(0x057E)),     // Vendor ID: Nintendo
+            (0x0202, u16e(product_id)), // Product ID
+            (0x0203, u16e(0x0001)),     // Version
             (0x0204, boolean(true)),
             (0x0205, u16e(0x0002)), // Vendor ID Source: USB-IF
         ],
@@ -265,8 +265,8 @@ fn chunked(id: u8, tid: u16, full: &[u8], offset: usize, max_bytes: usize) -> Ve
 }
 
 /// SDP リクエスト PDU を処理し、レスポンス PDU を返す。
-/// `mtu` は相手に送れる L2CAP ペイロードの上限。
-pub fn handle_request(req: &[u8], mtu: usize) -> Option<Vec<u8>> {
+/// `mtu` は相手に送れる L2CAP ペイロードの上限、`product_id` は PnP 情報に載せるプロダクト ID。
+pub fn handle_request(req: &[u8], mtu: usize, product_id: u16) -> Option<Vec<u8>> {
     if req.len() < 5 {
         return None;
     }
@@ -278,7 +278,7 @@ pub fn handle_request(req: &[u8], mtu: usize) -> Option<Vec<u8>> {
     };
     // PDU ヘッダ(5) + バイト数(2) + 継続状態(3) を除いた分だけ載せられる
     let room = mtu.saturating_sub(10).max(7);
-    let recs = records();
+    let recs = records(product_id);
     let res = (|| -> Option<Vec<u8>> {
         match id {
             // ServiceSearchRequest
@@ -353,7 +353,7 @@ mod tests {
         let mut cont = vec![0u8];
         let mut all = Vec::new();
         for _ in 0..100 {
-            let rsp = handle_request(&ssa_request(7, uuid16, max, &cont), 672).unwrap();
+            let rsp = handle_request(&ssa_request(7, uuid16, max, &cont), 672, 0x2009).unwrap();
             assert_eq!(rsp[0], 0x07);
             assert_eq!(u16::from_be_bytes([rsp[1], rsp[2]]), 7);
             let plen = u16::from_be_bytes([rsp[3], rsp[4]]) as usize;
@@ -404,14 +404,14 @@ mod tests {
     fn service_search_and_attribute() {
         let mut p = seq(&[uuid(0x1200)]);
         p.extend_from_slice(&[0x00, 0x10, 0x00]);
-        let rsp = handle_request(&pdu(0x02, 1, &p), 672).unwrap();
+        let rsp = handle_request(&pdu(0x02, 1, &p), 672, 0x2009).unwrap();
         assert_eq!(rsp, pdu(0x03, 1, &[0, 1, 0, 1, 0x00, 0x01, 0x00, 0x01, 0]));
 
         let mut p = 0x0001_0001u32.to_be_bytes().to_vec();
         p.extend_from_slice(&[0x01, 0x00]);
         p.extend_from_slice(&seq(&[u16e(0x0201)]));
         p.push(0);
-        let rsp = handle_request(&pdu(0x04, 2, &p), 672).unwrap();
+        let rsp = handle_request(&pdu(0x04, 2, &p), 672, 0x2009).unwrap();
         assert_eq!(
             rsp,
             pdu(
@@ -420,11 +420,26 @@ mod tests {
                 &[0, 8, 0x35, 6, 0x09, 0x02, 0x01, 0x09, 0x05, 0x7E, 0]
             )
         );
+
+        // プロダクト ID は種類ごとに変わる (Joy-Con (L) = 0x2006)
+        let mut p = 0x0001_0001u32.to_be_bytes().to_vec();
+        p.extend_from_slice(&[0x01, 0x00]);
+        p.extend_from_slice(&seq(&[u16e(0x0202)]));
+        p.push(0);
+        let rsp = handle_request(&pdu(0x04, 3, &p), 672, 0x2006).unwrap();
+        assert_eq!(
+            rsp,
+            pdu(
+                0x05,
+                3,
+                &[0, 8, 0x35, 6, 0x09, 0x02, 0x02, 0x09, 0x20, 0x06, 0]
+            )
+        );
     }
 
     #[test]
     fn malformed_is_error() {
-        let rsp = handle_request(&pdu(0x06, 3, &[0x35, 0x40]), 672).unwrap();
+        let rsp = handle_request(&pdu(0x06, 3, &[0x35, 0x40]), 672, 0x2009).unwrap();
         assert_eq!(rsp, pdu(0x01, 3, &[0x00, 0x03]));
     }
 }

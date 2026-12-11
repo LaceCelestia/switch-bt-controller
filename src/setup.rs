@@ -11,12 +11,12 @@ use crate::host::{ControllerInfo, Transport};
 use crate::msg::{ConsoleMsg, Incoming, Msg};
 use crate::realtek;
 
-pub const DEVICE_NAME: &str = "Pro Controller";
 /// Class of Device: Peripheral / Gamepad
 pub const DEVICE_CLASS: u32 = 0x00_2508;
 
-#[derive(Default)]
 pub struct Options {
+    /// Bluetooth のデバイス名 ("Pro Controller" など)
+    pub name: &'static str,
     pub fw: Option<PathBuf>,
     pub fw_config: Option<PathBuf>,
     /// ファームウェアを探すディレクトリ (exe のある場所など)
@@ -231,15 +231,15 @@ pub fn init(t: &dyn Transport, rx: &Receiver<Msg>, opts: &Options) -> Result<Con
     let cod = DEVICE_CLASS.to_le_bytes();
     s.cmd(op::WRITE_CLASS_OF_DEVICE, &cod[..3])?;
     let mut name = [0u8; 248];
-    name[..DEVICE_NAME.len()].copy_from_slice(DEVICE_NAME.as_bytes());
+    name[..opts.name.len()].copy_from_slice(opts.name.as_bytes());
     s.cmd(op::WRITE_LOCAL_NAME, &name)?;
 
     // 検索結果に名前が載るよう EIR にも入れておく
     s.cmd_optional(op::WRITE_INQUIRY_MODE, &[0x02]);
     let mut eir = [0u8; 241];
-    eir[1] = DEVICE_NAME.len() as u8 + 1;
+    eir[1] = opts.name.len() as u8 + 1;
     eir[2] = 0x09; // Complete Local Name
-    eir[3..3 + DEVICE_NAME.len()].copy_from_slice(DEVICE_NAME.as_bytes());
+    eir[3..3 + opts.name.len()].copy_from_slice(opts.name.as_bytes());
     s.cmd_optional(op::WRITE_EXTENDED_INQUIRY_RESPONSE, &eir);
 
     Ok(ControllerInfo {

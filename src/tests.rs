@@ -10,7 +10,7 @@ use crate::hci::{self, BdAddr, evt, op};
 use crate::host::{
     ControllerInfo, Host, HostEvent, PSM_HID_CONTROL, PSM_HID_INTERRUPT, PSM_SDP, Transport,
 };
-use crate::procon::ProCon;
+use crate::procon::{Kind, ProCon};
 
 #[derive(Default)]
 struct Wire {
@@ -368,7 +368,7 @@ fn pairing_sdp_and_handshake() {
     assert!(rig.host.hid_open());
 
     // --- Pro Controller のやり取り ---
-    let mut pc = ProCon::new(rig.host.info.addr.to_be_bytes());
+    let mut pc = ProCon::new(Kind::Pro, rig.host.info.addr.to_be_bytes());
     assert!(rig.host.send_interrupt(&pc.input_report(), true));
     let (cid, data) = rig.recv_l2cap().unwrap();
     assert_eq!(cid, itr_scid);
@@ -533,7 +533,7 @@ fn acl_credits_and_fragmentation() {
         peer: switch_addr(),
     });
 
-    let mut pc = ProCon::new([0; 6]);
+    let mut pc = ProCon::new(Kind::Pro, [0; 6]);
     // 54 バイトのフレーム = 27 バイト x 2 断片で、クレジットを使い切る
     let report = pc.input_report();
     assert!(rig.host.send_interrupt(&report, true));

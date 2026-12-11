@@ -120,6 +120,8 @@ pub struct Host {
     pub info: ControllerInfo,
     /// ペアリング待ち受け中は保存済みリンクキーを使わず、必ず新規ペアリングする
     pub pairing_mode: bool,
+    /// SDP の PnP 情報に載せるプロダクト ID (既定は Pro Controller)
+    pub product_id: u16,
     link_keys: HashMap<BdAddr, [u8; 16]>,
     cmd_credits: u8,
     cmd_queue: VecDeque<Vec<u8>>,
@@ -145,6 +147,7 @@ impl Host {
             t,
             info,
             pairing_mode: false,
+            product_id: 0x2009,
             link_keys: HashMap::new(),
             cmd_credits: 1,
             cmd_queue: VecDeque::new(),
@@ -622,7 +625,9 @@ impl Host {
         match psm {
             PSM_SDP => {
                 log::trace!("SDP< {:02X?}", payload);
-                if let Some(rsp) = sdp::handle_request(payload, remote_mtu as usize) {
+                if let Some(rsp) =
+                    sdp::handle_request(payload, remote_mtu as usize, self.product_id)
+                {
                     log::trace!("SDP> {:02X?}", rsp);
                     self.send_l2cap(remote_cid, &rsp);
                 }

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::msg::{ConsoleMsg, Msg};
-use crate::procon::{Buttons, LEFT_CAL, RIGHT_CAL};
+use crate::procon::{Buttons, Kind, LEFT_CAL, RIGHT_CAL};
 
 /// タップ時にボタンを押している時間と、離した後の待ち時間 (ミリ秒)
 pub const TAP_MS: u64 = 100;
@@ -36,42 +36,54 @@ pub enum Action {
     Quit,
 }
 
-pub const HELP: &str = "\
-コマンド一覧 (1 行に ; で区切って複数書けます)
-  a / b / x / y / l / r / zl / zr / plus / minus / home / capture
-  up / down / left / right / lstick / rstick
-      ボタンを短く押す。複数並べると同時押し (例: l r)
-      末尾に時間を付けるとその間押し続ける (例: a 2000ms)
+/// そのコントローラー向けのコマンド一覧。
+pub fn help_text(kind: Kind) -> String {
+    let stick = match kind {
+        Kind::Pro => "stick <l|r>",
+        _ => "stick",
+    };
+    format!(
+        "\
+コマンド一覧 ({name}。1 行に ; で区切って複数書けます)
+  {buttons}
+      ボタンを短く押す。複数並べると同時押し (例: {example})
+      末尾に時間を付けるとその間押し続ける (例: {first} 2000ms)
   hold <ボタン...>        押しっぱなしにする
   release [ボタン...]     離す (省略時は全ボタンを離しスティックも中心へ)
-  stick <l|r> <up|down|left|right|center> [時間ms]
-  stick <l|r> <X> <Y> [時間ms]   X, Y は -100..100 (右・上が正)
+  {stick} <up|down|left|right|center> [時間ms]
+  {stick} <X> <Y> [時間ms]   X, Y は -100..100 (右・上が正)
       時間を付けるとその後に中心へ戻す
   wait <ミリ秒>
   waitready               Switch に認識されるまで待つ (スクリプトの先頭用)
   repeat <回数> <コマンド>
   run <ファイル>          ファイルの各行を順に実行 (# 以降はコメント)
   status                  接続状態を表示
-  quit                    終了";
+  quit                    終了",
+        name = kind.device_name(),
+        buttons = Buttons::names(kind).join(" / "),
+        example = kind.register_buttons(),
+        first = Buttons::names(kind)[0],
+    )
+}
 
 fn parse_ms(tok: &str) -> Option<u64> {
     tok.strip_suffix("ms")?.parse().ok()
 }
 
-fn parse_buttons(toks: &[&str]) -> Result<Buttons, String> {
+fn parse_buttons(toks: &[&str], kind: Kind) -> Result<Buttons, String> {
     let mut b = Buttons::default();
     for t in toks {
-        b.insert(Buttons::from_name(t).ok_or_else(|| format!("不明なボタン: {t}"))?);
+        b.insert(Buttons::lookup(t, kind)?);
     }
     Ok(b)
 }
 
 /// 1 行を解釈して動作の列にする。
-pub fn parse_line(line: &str) -> Result<Vec<Action>, String> {
-    parse_depth(line, 0)
+pub fn parse_line(line: &str, kind: Kind) -> Result<Vec<Action>, String> {
+    parse_depth(line, 0, kind)
 }
 
-fn parse_depth(line: &str, depth: usize) -> Result<Vec<Action>, String> {
+fn parse_depth(line: &str, depth: usize, kind: Kind) -> Result<Vec<Action>, String> {
     let mut rest = line.split('#').next().unwrap_or("");
     let mut out = Vec::new();
     loop {
@@ -91,7 +103,7 @@ fn parse_depth(line: &str, depth: usize) -> Result<Vec<Action>, String> {
             if depth >= MAX_DEPTH {
                 return Err("repeat / run の入れ子が深すぎます".into());
             }
-            let actions = parse_depth(body, depth + 1)?;
+            let actions = parse_depth(body, depth + 1, kind)?;
             for _ in 0..n {
                 out.extend(actions.iter().cloned());
             }
@@ -101,12 +113,12 @@ fn parse_depth(line: &str, depth: usize) -> Result<Vec<Action>, String> {
         rest = tail;
         let toks: Vec<&str> = part.split_whitespace().collect();
         if !toks.is_empty() {
-            out.extend(parse_command(&toks, depth)?);
+            out.extend(parse_command(&toks, depth, kind)?);
         }
     }
 }
 
-fn parse_command(toks: &[&str], depth: usize) -> Result<Vec<Action>, String> {
+fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>, String> {
     let cmd = toks[0].to_ascii_lowercase();
     let args = &toks[1..];
     match cmd.as_str() {
@@ -125,23 +137,40 @@ fn parse_command(toks: &[&str], depth: usize) -> Result<Vec<Action>, String> {
             if args.is_empty() {
                 return Err("使い方: hold <ボタン...>".into());
             }
-            Ok(vec![Action::Press(parse_buttons(args)?)])
+            Ok(vec![Action::Press(parse_buttons(args, kind)?)])
         }
         "release" => {
             if args.is_empty() {
                 Ok(vec![Action::ReleaseAll])
             } else {
-                Ok(vec![Action::Release(parse_buttons(args)?)])
+                Ok(vec![Action::Release(parse_buttons(args, kind)?)])
             }
         }
         "stick" => {
-            const USAGE: &str = "使い方: stick <l|r> <up|down|left|right|center | X Y> [時間ms]";
-            let right = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("l" | "left") => false,
-                Some("r" | "right") => true,
-                _ => return Err(USAGE.into()),
+            const USAGE: &str = "使い方: stick <l|r> <up|down|left|right|center | X Y> [時間ms] (Joy-Con では l|r を省略可)";
+            let first = args.first().map(|s| s.to_ascii_lowercase());
+            let (right, mut rest) = match kind {
+                Kind::Pro => match first.as_deref() {
+                    Some("l" | "left") => (false, &args[1..]),
+                    Some("r" | "right") => (true, &args[1..]),
+                    _ => return Err(USAGE.into()),
+                },
+                // Joy-Con のスティックは 1 本なので、どちらかの指定は省略できる
+                _ => {
+                    let own_right = kind == Kind::JoyConR;
+                    match first.as_deref() {
+                        Some("l") if !own_right => (false, &args[1..]),
+                        Some("r") if own_right => (true, &args[1..]),
+                        Some("l" | "r") => {
+                            return Err(format!(
+                                "{} にそのスティックはありません",
+                                kind.device_name()
+                            ));
+                        }
+                        _ => (own_right, args),
+                    }
+                }
             };
-            let mut rest = &args[1..];
             let dur = rest.last().and_then(|t| parse_ms(t));
             if dur.is_some() {
                 rest = &rest[..rest.len() - 1];
@@ -190,7 +219,8 @@ fn parse_command(toks: &[&str], depth: usize) -> Result<Vec<Action>, String> {
             let mut out = Vec::new();
             for (i, l) in text.lines().enumerate() {
                 out.extend(
-                    parse_depth(l, depth + 1).map_err(|e| format!("{path}:{}: {e}", i + 1))?,
+                    parse_depth(l, depth + 1, kind)
+                        .map_err(|e| format!("{path}:{}: {e}", i + 1))?,
                 );
             }
             Ok(out)
@@ -205,7 +235,7 @@ fn parse_command(toks: &[&str], depth: usize) -> Result<Vec<Action>, String> {
             if names.is_empty() {
                 return Err(format!("不明なコマンド: {}", toks[0]));
             }
-            let b = parse_buttons(names).map_err(|e| format!("{e} (help で一覧を表示)"))?;
+            let b = parse_buttons(names, kind).map_err(|e| format!("{e} (help で一覧を表示)"))?;
             Ok(vec![
                 Action::Press(b),
                 Action::Wait(dur.unwrap_or(TAP_MS)),
@@ -218,7 +248,7 @@ fn parse_command(toks: &[&str], depth: usize) -> Result<Vec<Action>, String> {
 
 /// 動作列を順に実行する。待ち時間はこのスレッドで眠って作る。
 /// 戻り値が false なら終了要求。
-pub fn execute(actions: &[Action], tx: &Sender<Msg>) -> bool {
+pub fn execute(actions: &[Action], tx: &Sender<Msg>, kind: Kind) -> bool {
     let send = |m: ConsoleMsg| tx.send(Msg::Console(m)).is_ok();
     for a in actions {
         let ok = match a {
@@ -242,7 +272,7 @@ pub fn execute(actions: &[Action], tx: &Sender<Msg>) -> bool {
             }
             Action::Status => send(ConsoleMsg::Status),
             Action::Help => {
-                println!("{HELP}");
+                println!("{}", help_text(kind));
                 true
             }
             Action::Quit => {
@@ -264,7 +294,7 @@ fn stick_msg(right: bool, x: f32, y: f32) -> ConsoleMsg {
 }
 
 /// 標準入力を読み続けるスレッドを起動する。
-pub fn spawn(tx: Sender<Msg>) {
+pub fn spawn(tx: Sender<Msg>, kind: Kind) {
     thread::Builder::new()
         .name("console".into())
         .spawn(move || {
@@ -280,9 +310,9 @@ pub fn spawn(tx: Sender<Msg>) {
                     }
                     Ok(_) => {}
                 }
-                match parse_line(&line) {
+                match parse_line(&line, kind) {
                     Ok(actions) => {
-                        if !execute(&actions, &tx) {
+                        if !execute(&actions, &tx, kind) {
                             return;
                         }
                     }
@@ -298,14 +328,14 @@ mod tests {
     use super::*;
 
     fn btn(n: &str) -> Buttons {
-        Buttons::from_name(n).unwrap()
+        Buttons::lookup(n, Kind::Pro).unwrap()
     }
 
     #[test]
     fn tap_and_hold() {
         let a = btn("a");
         assert_eq!(
-            parse_line("a").unwrap(),
+            parse_line("a", Kind::Pro).unwrap(),
             vec![
                 Action::Press(a),
                 Action::Wait(TAP_MS),
@@ -316,7 +346,7 @@ mod tests {
         let mut lr = btn("l");
         lr.insert(btn("r"));
         assert_eq!(
-            parse_line("L R 500ms").unwrap(),
+            parse_line("L R 500ms", Kind::Pro).unwrap(),
             vec![
                 Action::Press(lr),
                 Action::Wait(500),
@@ -325,12 +355,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_line("hold zl").unwrap(),
+            parse_line("hold zl", Kind::Pro).unwrap(),
             vec![Action::Press(btn("zl"))]
         );
-        assert_eq!(parse_line("release").unwrap(), vec![Action::ReleaseAll]);
         assert_eq!(
-            parse_line("release zl").unwrap(),
+            parse_line("release", Kind::Pro).unwrap(),
+            vec![Action::ReleaseAll]
+        );
+        assert_eq!(
+            parse_line("release zl", Kind::Pro).unwrap(),
             vec![Action::Release(btn("zl"))]
         );
     }
@@ -338,7 +371,7 @@ mod tests {
     #[test]
     fn sticks_and_wait() {
         assert_eq!(
-            parse_line("stick l up 300ms").unwrap(),
+            parse_line("stick l up 300ms", Kind::Pro).unwrap(),
             vec![
                 Action::Stick {
                     right: false,
@@ -354,7 +387,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_line("stick r -50 100").unwrap(),
+            parse_line("stick r -50 100", Kind::Pro).unwrap(),
             vec![Action::Stick {
                 right: true,
                 x: -0.5,
@@ -362,22 +395,73 @@ mod tests {
             }]
         );
         assert_eq!(
-            parse_line("wait 250; wait 10ms").unwrap(),
+            parse_line("wait 250; wait 10ms", Kind::Pro).unwrap(),
             vec![Action::Wait(250), Action::Wait(10)]
         );
-        assert!(parse_line("stick l 200 0").is_err());
-        assert!(parse_line("stick x up").is_err());
+        assert!(parse_line("stick l 200 0", Kind::Pro).is_err());
+        assert!(parse_line("stick x up", Kind::Pro).is_err());
     }
 
     #[test]
     fn repeat_comments_errors() {
-        let v = parse_line("repeat 3 hold a; wait 5 # コメント").unwrap();
+        let v = parse_line("repeat 3 hold a; wait 5 # コメント", Kind::Pro).unwrap();
         assert_eq!(v.len(), 6);
         assert_eq!(v[4], Action::Press(btn("a")));
         assert_eq!(v[5], Action::Wait(5));
-        assert_eq!(parse_line("  # 何もしない").unwrap(), vec![]);
-        assert!(parse_line("foo").is_err());
-        assert!(parse_line("repeat x a").is_err());
-        assert_eq!(parse_line("quit").unwrap(), vec![Action::Quit]);
+        assert_eq!(parse_line("  # 何もしない", Kind::Pro).unwrap(), vec![]);
+        assert!(parse_line("foo", Kind::Pro).is_err());
+        assert!(parse_line("repeat x a", Kind::Pro).is_err());
+        assert_eq!(parse_line("quit", Kind::Pro).unwrap(), vec![Action::Quit]);
+    }
+
+    #[test]
+    fn joycon_commands() {
+        let l = Kind::JoyConL;
+        let r = Kind::JoyConR;
+        // SL+SR の同時押し
+        let mut slsr = Buttons::lookup("sl", l).unwrap();
+        slsr.insert(Buttons::lookup("sr", l).unwrap());
+        assert_eq!(parse_line("sl sr", l).unwrap()[0], Action::Press(slsr));
+        // 無いボタンはエラー
+        assert!(parse_line("a", l).is_err());
+        assert!(parse_line("sl", Kind::Pro).is_err());
+        // スティックは左右の指定を省略できる
+        assert_eq!(
+            parse_line("stick up", l).unwrap(),
+            vec![Action::Stick {
+                right: false,
+                x: 0.0,
+                y: 1.0
+            }]
+        );
+        assert_eq!(
+            parse_line("stick left 200ms", r).unwrap(),
+            vec![
+                Action::Stick {
+                    right: true,
+                    x: -1.0,
+                    y: 0.0
+                },
+                Action::Wait(200),
+                Action::Stick {
+                    right: true,
+                    x: 0.0,
+                    y: 0.0
+                }
+            ]
+        );
+        assert_eq!(
+            parse_line("stick r 50 -50", r).unwrap(),
+            vec![Action::Stick {
+                right: true,
+                x: 0.5,
+                y: -0.5
+            }]
+        );
+        assert!(parse_line("stick r up", l).is_err());
+        assert!(parse_line("stick l up", r).is_err());
+        assert!(parse_line("stick", l).is_err());
+        assert!(help_text(l).contains("sl"));
+        assert!(!help_text(Kind::Pro).contains(" sl "));
     }
 }
