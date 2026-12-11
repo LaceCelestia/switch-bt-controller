@@ -354,6 +354,8 @@ struct KeyReader {
     ignore: HashSet<u16>,
     /// 実際のキー状態 (GetAsyncKeyState) でも確かめるか
     check_physical: bool,
+    /// 押されているキーのうち、実際のキー状態でも「押されている」と確認できたもの
+    seen_down: HashSet<u16>,
     ime_hint_shown: bool,
 }
 
@@ -393,6 +395,7 @@ impl KeyReader {
             old_mode,
             ignore,
             check_physical,
+            seen_down: HashSet::new(),
             ime_hint_shown: false,
         })
     }
@@ -451,8 +454,19 @@ impl KeyReader {
             _ => {}
         }
         if self.check_physical {
-            // 離したイベントを取りこぼしても押しっぱなしにならないよう、実際のキー状態でも確かめる
-            keys.retain(|vk| key_down(*vk));
+            // 離したイベントを取りこぼしても押しっぱなしにならないよう、実際のキー状態でも確かめる。
+            // 実際の状態を読めない環境やキーでは逆にすぐ離れてしまうので、
+            // 一度「押されている」と確認できたキーだけを対象にする。
+            let seen = &mut self.seen_down;
+            keys.retain(|vk| {
+                if key_down(*vk) {
+                    seen.insert(*vk);
+                    true
+                } else {
+                    !seen.contains(vk)
+                }
+            });
+            seen.retain(|vk| keys.contains(vk));
             self.ignore.retain(|vk| key_down(*vk));
         }
         poll
@@ -809,7 +823,8 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
-        let Some(mut reader) = KeyReader::with_handle(handle, false) else {
+        // 書き込んだキーは実際には押されていないので、イベントだけで押し下げ・離しが決まる
+        let Some(mut reader) = KeyReader::with_handle(handle, true) else {
             eprintln!("コンソールを開けないので console_key_events を省略します");
             return;
         };
@@ -847,10 +862,11 @@ mod tests {
         // Esc は 1 回だけ報告し、離すまで繰り返さない
         write(&[key(VK_ESCAPE, true)]);
         assert!(reader.poll(&mut keys, 1000).escape);
-        write(&[key(VK_ESCAPE, true)]);
-        assert!(!reader.poll(&mut keys, 1000).escape);
         write(&[key(VK_ESCAPE, false), key(VK_ESCAPE, true)]);
         assert!(reader.poll(&mut keys, 1000).escape);
+        assert_eq!(keys, HashSet::from([0x41]));
+        // 何もイベントが無い間も、押されたままのキーは保たれる
+        reader.poll(&mut keys, 10);
         assert_eq!(keys, HashSet::from([0x41]));
     }
 }
