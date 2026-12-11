@@ -1,0 +1,4 @@
+/target
+pairing.txt
+*.log
+/firmware/*.bin

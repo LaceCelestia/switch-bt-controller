@@ -1,0 +1,16 @@
+[package]
+name = "switch-bt-controller"
+version = "0.1.0"
+edition = "2024"
+description = "Windows から Nintendo Switch を Bluetooth の Pro Controller として操作する CLI"
+
+[dependencies]
+anyhow = "1.0.105"
+log = { version = "0.4", features = ["std"] }
+nusb = "0.2.9"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"

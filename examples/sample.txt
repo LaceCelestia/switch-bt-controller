@@ -1,0 +1,12 @@
+# サンプルスクリプト: 接続後に `run examples\sample.txt` で実行します。
+# 「持ちかた/順番を変える」画面で登録を済ませ、HOME メニューへ戻ります。
+
+waitready        # Switch に認識されるまで待つ
+l r              # L+R を押して登録
+wait 1000
+a                # 画面を閉じる
+wait 1000
+home             # HOME メニューへ
+wait 1500
+stick l right 300ms
+stick l left 300ms

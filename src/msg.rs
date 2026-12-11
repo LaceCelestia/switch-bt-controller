@@ -1,0 +1,29 @@
+//! メインループに届くメッセージ。
+
+use crate::procon::Buttons;
+
+pub enum Incoming {
+    Event(Vec<u8>),
+    Acl(Vec<u8>),
+    Error(String),
+}
+
+pub enum ConsoleMsg {
+    /// ボタンを押す (既に押されているものは維持)
+    Press(Buttons),
+    /// ボタンを離す
+    Release(Buttons),
+    /// スティック位置 (0..=0xFFF, 中心 0x800)
+    Stick {
+        right: bool,
+        x: u16,
+        y: u16,
+    },
+    Status,
+    Quit,
+}
+
+pub enum Msg {
+    Hci(Incoming),
+    Console(ConsoleMsg),
+}
