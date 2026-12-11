@@ -13,6 +13,8 @@ pub enum ConsoleMsg {
     Press(Buttons),
     /// ボタンを離す
     Release(Buttons),
+    /// 押されているボタンをこの組み合わせに置き換える (操作モード)
+    SetButtons(Buttons),
     /// スティック位置 (0..=0xFFF, 中心 0x800)
     Stick {
         right: bool,

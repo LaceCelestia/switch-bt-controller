@@ -104,6 +104,73 @@ switch-bt-controller pair --controller joycon-r
 - L と R を 2 本 1 組で使うには、ドングルを 2 個用意して `--device` で分け、2 つ同時に起動します。
   登録画面では左で `hold l`、右で `hold r` として同時押しにします。
 
+### キーボード・ゲームパッドで操作する (操作モード)
+
+接続後に `play` と入力するか、起動時に `--play` を付けると、キーボードと PC につないだゲームパッドの入力が
+そのまま Switch に送られます。Esc でコマンド入力に戻ります。
+
+```
+switch-bt-controller --play
+```
+
+既定の割り当て (Pro Controller のとき):
+
+| Switch 側の操作 | キーボード | ゲームパッド (Xbox 配列) |
+| --- | --- | --- |
+| 左スティック | W A S D | 左スティック (アナログ) |
+| 右スティック | 矢印キー | 右スティック (アナログ) |
+| A / B / X / Y | L / K / I / J | B / A / Y / X (位置が同じボタン) |
+| 十字ボタン 上 / 下 / 左 / 右 | T / G / F / H | 十字キー |
+| L / R | Q / E | LB / RB |
+| ZL / ZR | Shift / Space | LT / RT |
+| + / - | Enter / Backspace | Start / Back |
+| スティック押し込み 左 / 右 | C / V | スティック押し込み |
+| HOME | P または Home | Guide (Xbox ボタン) |
+| キャプチャー | O | (なし) |
+
+- キーボードは、このツールのウィンドウが前面にあるときだけ効きます。ゲームパッドは他のウィンドウが前面でも効きます。
+- 日本語入力 (IME) がオンだとキーが届きません。半角英数に切り替えてください。
+- ゲームパッドは起動後に抜き差ししても自動で使われます (最初に見つかった 1 台)。
+- XInput 対応のパッド (Xbox コントローラーなど) は上の割り当てですぐ使えます。Xbox 配列は A/B と X/Y の位置が
+  Switch と逆なので、既定では「位置が同じボタン」に割り当てています (刻印どおりにしたい場合は下の方法で変更)。
+- XInput に対応していないパッドも使えますが、ボタンの並びが機種ごとに違うため既定の割り当てはありません。
+  下の `assign` で割り当ててください。XInput パッドがつながっている間は、そちらだけを読みます。
+- Guide ボタンは Windows の Xbox Game Bar にも反応されることがあります。気になる場合は別のボタンに割り当ててください。
+- Joy-Con を横持ち (1 本) で使うときは `--sideways` を付けると、スティックの向きとボタンの役割を 90 度回した割り当てになります。
+  付けないときは縦持ち向けで、ゲームパッドは Joy-Con (L) なら左半分、Joy-Con (R) なら右半分だけを使います。
+
+#### 割り当てを変える
+
+**押して選ぶ (おすすめ)**: 操作ごとに、使いたいキーやパッドのボタン・スティックを 1 つ入力します。Esc でその操作は変えずに次へ進みます。
+
+```
+switch-bt-controller assign              全部の操作を順に
+switch-bt-controller assign a b home     A・B・HOME だけ
+switch-bt-controller assign lstick-up    左スティックの上方向
+```
+
+結果は exe と同じ場所の `mapping.txt` (Joy-Con は `mapping-joycon-l.txt` / `mapping-joycon-r.txt`) に保存され、次回から使われます。
+キーボードとゲームパッドの割り当ては別々に持てます (キーを割り当て直してもパッド側は変わりません)。
+接続中のプロンプトでも `assign a` のように同じことができます。ドングルが無くても使えます。
+
+**ファイルを編集する**: `switch-bt-controller map` で今の割り当てを表示します。`mapping.txt` がまだ無ければ既定の内容で作るので、メモ帳などで編集してください。
+
+```
+# 入力 = 操作
+z = a                      # Z キーで A
+x = zl zr                  # 空白で区切ると同時押し
+pad:a = a                  # パッドの A を刻印どおり A に
+pad:b = b
+pad:rstick-up = x          # スティックの方向をボタンに
+joy:button3 = y            # XInput 非対応パッドのボタン 3
+pad-deadzone = 20          # スティックの遊び (%)
+```
+
+- 入力の名前は `switch-bt-controller inputs` で実際に押して確かめられます (名前の無いキーは `vkba` のような形で表示されます)。
+- 操作は Switch 側のボタン名 (`a` `zl` `home` など) か、`lstick-up` `rstick-left` のようなスティックの方向です。
+- ファイルがあるときは、そこに書かれた割り当てだけが有効です (行を消すとその割り当ては無くなります)。
+  既定に戻すにはファイルを削除します。別のファイルを使うときは `--map PATH` で指定します。
+
 ### 操作コマンド
 
 接続後、プロンプトに 1 行ずつ入力します。`;` で区切ると 1 行に複数書けます。
@@ -125,6 +192,10 @@ switch-bt-controller pair --controller joycon-r
 | `repeat 10 a; wait 200` | 行の残りを 10 回繰り返す |
 | `run ファイル名` | ファイルの各行を順に実行 (`#` 以降はコメント) |
 | `waitready` | Switch に認識されるまで待つ (スクリプトの先頭用) |
+| `play` | 操作モードに入る (Esc で戻る) |
+| `map` | キーボードとゲームパッドの割り当てを表示 |
+| `assign a b` | 割り当てを押して選び直す (省略時は全操作) |
+| `inputs` | 押したキーやボタンの名前を表示 (Esc で戻る) |
 | `status` | 接続状態を表示 |
 | `quit` | 切断して終了 (Ctrl+C でも可) |
 
@@ -138,6 +209,9 @@ type examples\sample.txt | switch-bt-controller
 
 ```
 --controller 種類     pro (既定) / joycon-l / joycon-r
+--play                認識されたらすぐ操作モードに入る
+--map PATH            割り当てファイル (既定: exe と同じ場所の mapping.txt)
+--sideways            Joy-Con 横持ち向けの既定の割り当てにする (割り当てファイルが無いとき)
 --device VID:PID      使うドングルを指定
 --fw PATH             Realtek 用ファームウェアのパス
 --fw-config PATH      Realtek 用設定ファイルのパス
@@ -166,6 +240,7 @@ type examples\sample.txt | switch-bt-controller
 - 1 プロセスでエミュレートするのは 1 台です (Pro Controller か Joy-Con 1 本)。
 - ジャイロ (6 軸センサー) は静止状態の固定値を返します。モーション操作はできません。
 - 振動、NFC (amiibo)、IR カメラには対応していません。
+- 操作モードのキーボード入力は Windows のコンソールでのみ動きます。マウスの割り当てや、パッドを複数台まとめて使うことはできません。
 - Switch 2 では確認していません。
 
 ## 仕組み
@@ -183,6 +258,9 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 | `src/sdp.rs` | SDP サーバー (HID レコードと PnP 情報レコード) |
 | `src/procon.rs` | コントローラーの種類ごとの違い、サブコマンド応答、SPI フラッシュ内容、入力レポート |
 | `src/console.rs` | 操作コマンドの解釈と実行 |
+| `src/mapping.rs` | キーボード・ゲームパッドの入力と Switch 側の操作の割り当て (割り当てファイルの読み書き) |
+| `src/gamepad.rs` | PC につないだゲームパッドの読み取り (XInput、非対応パッドは winmm のジョイスティック API) |
+| `src/play.rs` | 操作モード、入力名の確認、押して選ぶ割り当て (キーはコンソールのキーイベントで取得) |
 | `src/storage.rs` | ペアリング情報の保存 |
 | `src/tests.rs` | 模擬コントローラー + 模擬 Switch を相手にした結合テスト |
 

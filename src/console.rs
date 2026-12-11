@@ -1,12 +1,14 @@
 //! 標準入力から受け取るコマンドの解釈と実行。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
+use crate::mapping::{self, Mapping, Target};
 use crate::msg::{ConsoleMsg, Msg};
+use crate::play;
 use crate::procon::{Buttons, Kind, LEFT_CAL, RIGHT_CAL};
 
 /// タップ時にボタンを押している時間と、離した後の待ち時間 (ミリ秒)
@@ -15,6 +17,45 @@ const MAX_DEPTH: usize = 8;
 
 /// Switch にコントローラーとして認識済みか (メインループが更新する)
 pub static READY: AtomicBool = AtomicBool::new(false);
+
+/// コマンドの実行に使う状態。
+pub struct Ctx {
+    pub kind: Kind,
+    /// キーボード・ゲームパッドの割り当て
+    pub mapping: Mapping,
+    /// 割り当てファイルの場所 (無ければ assign で作る)
+    pub map_path: PathBuf,
+}
+
+impl Ctx {
+    pub fn show_mapping(&self) {
+        let note = if self.map_path.exists() {
+            ""
+        } else {
+            " (まだ無いので既定の割り当てを使っています)"
+        };
+        println!("割り当てファイル: {}{note}", self.map_path.display());
+        println!("{}", self.mapping.describe());
+    }
+
+    /// 押して選ぶ対話式の割り当て。変更があればファイルに保存する。
+    pub fn assign(&mut self, targets: &[Target]) {
+        let all;
+        let targets = if targets.is_empty() {
+            all = mapping::all_targets(self.kind);
+            &all[..]
+        } else {
+            targets
+        };
+        if !play::assign(&mut self.mapping, targets) {
+            return;
+        }
+        match self.mapping.save(&self.map_path) {
+            Ok(()) => println!("割り当てを {} に保存しました", self.map_path.display()),
+            Err(e) => println!("{e} (今回の起動中だけ有効です)"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -32,6 +73,14 @@ pub enum Action {
     /// Switch にコントローラーとして認識されるまで待つ
     WaitReady,
     Status,
+    /// 操作モード (キーボードとゲームパッドの入力をそのまま送る)
+    Play,
+    /// 今の割り当てを表示
+    ShowMap,
+    /// 押した入力の名前を表示
+    Inputs,
+    /// 対話式の割り当て (空なら全操作)
+    Assign(Vec<Target>),
     Help,
     Quit,
 }
@@ -57,6 +106,11 @@ pub fn help_text(kind: Kind) -> String {
   waitready               Switch に認識されるまで待つ (スクリプトの先頭用)
   repeat <回数> <コマンド>
   run <ファイル>          ファイルの各行を順に実行 (# 以降はコメント)
+  play                    操作モード: キーボードとゲームパッドでそのまま操作する (Esc で戻る)
+  map                     キーボードとゲームパッドの割り当てを表示
+  assign [操作...]        割り当てを変える。操作ごとに使いたいキーやパッドのボタンを押す
+                          (省略時は全操作を順に。例: assign a b lstick-up)
+  inputs                  押したキーやパッドのボタンの名前を表示 (割り当てファイルを書くとき用)
   status                  接続状態を表示
   quit                    終了",
         name = kind.device_name(),
@@ -125,6 +179,16 @@ fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>,
         "quit" | "exit" | "q" => Ok(vec![Action::Quit]),
         "help" | "?" => Ok(vec![Action::Help]),
         "status" => Ok(vec![Action::Status]),
+        "play" | "keys" | "pad" => Ok(vec![Action::Play]),
+        "map" | "mapping" => Ok(vec![Action::ShowMap]),
+        "inputs" | "monitor" => Ok(vec![Action::Inputs]),
+        "assign" => {
+            let targets = args
+                .iter()
+                .map(|t| Target::parse(t, kind))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(vec![Action::Assign(targets)])
+        }
         "waitready" => Ok(vec![Action::WaitReady]),
         "wait" | "sleep" => {
             let t = args.first().ok_or("使い方: wait <ミリ秒>")?;
@@ -248,7 +312,8 @@ fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>,
 
 /// 動作列を順に実行する。待ち時間はこのスレッドで眠って作る。
 /// 戻り値が false なら終了要求。
-pub fn execute(actions: &[Action], tx: &Sender<Msg>, kind: Kind) -> bool {
+pub fn execute(actions: &[Action], tx: &Sender<Msg>, ctx: &mut Ctx) -> bool {
+    let kind = ctx.kind;
     let send = |m: ConsoleMsg| tx.send(Msg::Console(m)).is_ok();
     for a in actions {
         let ok = match a {
@@ -271,6 +336,19 @@ pub fn execute(actions: &[Action], tx: &Sender<Msg>, kind: Kind) -> bool {
                 true
             }
             Action::Status => send(ConsoleMsg::Status),
+            Action::Play => play::play(&ctx.mapping, kind, tx),
+            Action::ShowMap => {
+                ctx.show_mapping();
+                true
+            }
+            Action::Inputs => {
+                play::monitor(&ctx.mapping);
+                true
+            }
+            Action::Assign(targets) => {
+                ctx.assign(targets);
+                true
+            }
             Action::Help => {
                 println!("{}", help_text(kind));
                 true
@@ -293,11 +371,15 @@ fn stick_msg(right: bool, x: f32, y: f32) -> ConsoleMsg {
     ConsoleMsg::Stick { right, x, y }
 }
 
-/// 標準入力を読み続けるスレッドを起動する。
-pub fn spawn(tx: Sender<Msg>, kind: Kind) {
+/// 標準入力を読み続けるスレッドを起動する。initial は最初に実行する動作。
+pub fn spawn(tx: Sender<Msg>, mut ctx: Ctx, initial: Vec<Action>) {
     thread::Builder::new()
         .name("console".into())
         .spawn(move || {
+            let kind = ctx.kind;
+            if !execute(&initial, &tx, &mut ctx) {
+                return;
+            }
             let stdin = std::io::stdin();
             let mut line = String::new();
             loop {
@@ -312,7 +394,7 @@ pub fn spawn(tx: Sender<Msg>, kind: Kind) {
                 }
                 match parse_line(&line, kind) {
                     Ok(actions) => {
-                        if !execute(&actions, &tx, kind) {
+                        if !execute(&actions, &tx, &mut ctx) {
                             return;
                         }
                     }
@@ -463,5 +545,34 @@ mod tests {
         assert!(parse_line("stick", l).is_err());
         assert!(help_text(l).contains("sl"));
         assert!(!help_text(Kind::Pro).contains(" sl "));
+    }
+
+    #[test]
+    fn input_mode_commands() {
+        let kind = Kind::Pro;
+        assert_eq!(parse_line("play", kind).unwrap(), vec![Action::Play]);
+        assert_eq!(parse_line("map", kind).unwrap(), vec![Action::ShowMap]);
+        assert_eq!(parse_line("inputs", kind).unwrap(), vec![Action::Inputs]);
+        assert_eq!(
+            parse_line("assign", kind).unwrap(),
+            vec![Action::Assign(vec![])]
+        );
+        assert_eq!(
+            parse_line("assign A lstick-up", kind).unwrap(),
+            vec![Action::Assign(vec![
+                Target::parse("a", kind).unwrap(),
+                Target::parse("lstick-up", kind).unwrap()
+            ])]
+        );
+        assert!(parse_line("assign hoge", kind).is_err());
+        assert!(parse_line("assign rstick-up", Kind::JoyConL).is_err());
+        // スクリプトの中でも使える
+        assert_eq!(
+            parse_line("waitready; play", kind).unwrap(),
+            vec![Action::WaitReady, Action::Play]
+        );
+        for cmd in ["play", "map", "assign", "inputs"] {
+            assert!(help_text(kind).contains(cmd));
+        }
     }
 }

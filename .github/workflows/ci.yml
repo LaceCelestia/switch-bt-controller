@@ -1,0 +1,26 @@
+name: CI
+
+# main への push と pull request で、Windows 上のテストとビルド、起動確認を行う。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Smoke test
+        shell: pwsh
+        run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe

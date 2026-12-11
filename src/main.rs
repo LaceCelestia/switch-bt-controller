@@ -4,10 +4,13 @@
 //! HCI / L2CAP / SDP / HID を自前で話す。
 
 mod console;
+mod gamepad;
 mod hci;
 mod host;
 mod logger;
+mod mapping;
 mod msg;
+mod play;
 mod procon;
 mod realtek;
 mod sdp;
@@ -17,7 +20,7 @@ mod storage;
 mod tests;
 mod usb;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -25,6 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 
 use host::{Host, HostEvent};
+use mapping::{Mapping, Target};
 use msg::{ConsoleMsg, Incoming, Msg};
 use procon::{Kind, ProCon};
 use storage::Pairing;
@@ -40,10 +44,21 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
   pair      ペアリングし直す (Switch の「持ちかた/順番を変える」画面で待ち受け)
   connect   ペアリング済みの Switch へ再接続する
   list      使えそうな USB Bluetooth ドングルを一覧表示する
+  map       キーボードとゲームパッドの割り当てを表示する。割り当てファイルが無ければ既定の内容で作る
+  assign [操作...]  割り当てを変える。操作ごとに使いたいキーやパッドのボタンを押して選ぶ
+            (省略時は全操作を順に。例: assign a b lstick-up)
+  inputs    押したキーやパッドのボタンの名前を表示する (割り当てファイルを手で書くとき用)
   help      この説明を表示する
+  ※ map / assign / inputs はドングルが無くても使えます
 
 オプション:
   --controller 種類     pro (既定) / joycon-l / joycon-r
+  --play                Switch に認識されたら、すぐ操作モード (キーボードとゲームパッドで
+                        そのまま操作) に入る。Esc でコマンド入力に戻る
+  --map PATH            割り当てファイル (既定: exe と同じ場所の mapping.txt。
+                        Joy-Con は mapping-joycon-l.txt / mapping-joycon-r.txt)
+  --sideways            Joy-Con を横持ち (1 本で使う) 向きの既定の割り当てにする
+                        (割り当てファイルがまだ無いときだけ意味があります)
   --device VID:PID      使うドングルを指定 (例: 0A12:0001)。1 個だけなら不要
   --fw PATH             Realtek 用ファームウェア (既定: firmware\\rtl8761bu_fw.bin)
   --fw-config PATH      Realtek 用設定ファイル (既定: firmware\\rtl8761bu_config.bin)
@@ -54,7 +69,7 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
   --no-log              詳細ログをファイルに書かない
   -v, --verbose         画面にも詳細を表示 (-vv で HCI パケットまで)
 
-接続後は a / b / home / stick l up などのコマンドを入力します (help で一覧)。";
+接続後は a / b / home / stick l up などのコマンドを入力するか、play で操作モードに入ります (help で一覧)。";
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Cmd {
@@ -62,12 +77,20 @@ enum Cmd {
     Pair,
     Connect,
     List,
+    Map,
+    Assign,
+    Inputs,
     Help,
 }
 
 struct Args {
     cmd: Cmd,
     kind: Kind,
+    play: bool,
+    sideways: bool,
+    map_file: Option<PathBuf>,
+    /// assign コマンドの対象
+    targets: Vec<String>,
     device: Option<(u16, u16)>,
     fw: Option<PathBuf>,
     fw_config: Option<PathBuf>,
@@ -81,6 +104,10 @@ fn parse_args() -> Result<Args> {
     let mut a = Args {
         cmd: Cmd::Auto,
         kind: Kind::Pro,
+        play: false,
+        sideways: false,
+        map_file: None,
+        targets: Vec::new(),
         device: None,
         fw: None,
         fw_config: None,
@@ -96,6 +123,12 @@ fn parse_args() -> Result<Args> {
             "pair" => a.cmd = Cmd::Pair,
             "connect" | "reconnect" => a.cmd = Cmd::Connect,
             "list" => a.cmd = Cmd::List,
+            "map" | "mapping" => a.cmd = Cmd::Map,
+            "assign" => a.cmd = Cmd::Assign,
+            "inputs" => a.cmd = Cmd::Inputs,
+            "--play" => a.play = true,
+            "--sideways" => a.sideways = true,
+            "--map" => a.map_file = Some(value("--map")?.into()),
             "help" | "-h" | "--help" | "/?" => a.cmd = Cmd::Help,
             "--controller" | "-c" => {
                 let v = value("--controller")?;
@@ -116,6 +149,10 @@ fn parse_args() -> Result<Args> {
             "--no-log" => a.no_log = true,
             "-v" | "--verbose" => a.verbose += 1,
             "-vv" => a.verbose += 2,
+            // assign の後ろに並べた名前は、割り当てる操作
+            other if a.cmd == Cmd::Assign && !other.starts_with('-') => {
+                a.targets.push(other.to_string())
+            }
             other => bail!("不明な引数: {other}\n\n{USAGE}"),
         }
     }
@@ -184,6 +221,94 @@ fn list() -> Result<()> {
     Ok(())
 }
 
+/// exe と同じ場所 (設定やログの既定の置き場)。
+fn base_dir() -> PathBuf {
+    setup::default_search_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Joy-Con はファイル名に種類を入れ、Pro Controller や左右を同時に動かしても混ざらないようにする。
+fn file_suffix(kind: Kind) -> String {
+    match kind {
+        Kind::Pro => String::new(),
+        _ => format!("-{}", kind.slug()),
+    }
+}
+
+/// 割り当てファイルを読む。無ければ既定の割り当てを使う。
+/// 戻り値は (割り当て, ファイルの場所, ファイルがあったか)。
+fn load_mapping(args: &Args, base: &Path) -> Result<(Mapping, PathBuf, bool)> {
+    let kind = args.kind;
+    let path = args
+        .map_file
+        .clone()
+        .unwrap_or_else(|| base.join(format!("mapping{}.txt", file_suffix(kind))));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let map = mapping::decode_text(&bytes)
+                .and_then(|text| Mapping::parse(&text, kind))
+                .map_err(|e| anyhow!("割り当てファイル {}: {e}", path.display()))?;
+            if args.sideways {
+                println!(
+                    "割り当てファイル {} があるので、--sideways は使いません",
+                    path.display()
+                );
+            }
+            Ok((map, path, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((Mapping::default_for(kind, args.sideways), path, false))
+        }
+        Err(e) => Err(anyhow!(
+            "割り当てファイル {} を読めません: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// map コマンド: 割り当てを表示し、ファイルが無ければ既定の内容で作る。
+fn show_map(args: &Args) -> Result<()> {
+    let (map, path, existed) = load_mapping(args, &base_dir())?;
+    if existed {
+        println!("割り当てファイル: {}", path.display());
+    } else {
+        map.save(&path).map_err(|e| anyhow!(e))?;
+        println!(
+            "既定の割り当てで {} を作りました。メモ帳などで編集するか、assign コマンドで変更できます",
+            path.display()
+        );
+    }
+    println!("{}", map.describe());
+    Ok(())
+}
+
+/// assign コマンド: 押して選ぶ対話式の割り当て。
+fn assign(args: &Args) -> Result<()> {
+    let (mapping, map_path, _) = load_mapping(args, &base_dir())?;
+    let targets = args
+        .targets
+        .iter()
+        .map(|t| Target::parse(t, args.kind))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!(e))?;
+    let mut ctx = console::Ctx {
+        kind: args.kind,
+        mapping,
+        map_path,
+    };
+    ctx.assign(&targets);
+    Ok(())
+}
+
+/// inputs コマンド: 押した入力の名前を表示する。
+fn inputs(args: &Args) -> Result<()> {
+    let (map, _, _) = load_mapping(args, &base_dir())?;
+    play::monitor(&map);
+    Ok(())
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     /// 検出可能にして Switch からの接続を待つ
@@ -203,6 +328,8 @@ struct App {
     retry_at: Option<Instant>,
     attempts: u32,
     ready_announced: bool,
+    /// 認識されたらすぐ操作モードに入る (--play)
+    auto_play: bool,
 }
 
 const PAIR_GUIDE: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…";
@@ -280,17 +407,29 @@ impl App {
                         .and_then(procon::player_number)
                         .map(|n| format!(" (プレイヤー {n})"))
                         .unwrap_or_default();
-                    log::info!(
-                        "コントローラーとして認識されました{n}。コマンドを入力できます (help で一覧、quit で終了)"
-                    );
+                    if self.auto_play {
+                        log::info!("コントローラーとして認識されました{n}");
+                    } else {
+                        log::info!(
+                            "コントローラーとして認識されました{n}。コマンドを入力できます (help で一覧、play でキーボード・ゲームパッド操作、quit で終了)"
+                        );
+                    }
                     if self.mode == Mode::Pair {
-                        let hint = match self.kind {
-                            Kind::Pro => "まず `l r` で L+R を押し、`a` で画面を閉じてください",
-                            Kind::JoyConL => {
+                        let hint = match (self.kind, self.auto_play) {
+                            (Kind::Pro, false) => {
+                                "まず `l r` で L+R を押し、`a` で画面を閉じてください"
+                            }
+                            (Kind::Pro, true) => {
+                                "まず L+R を押し、A で画面を閉じてください (割り当て表のキーやボタンで操作します)"
+                            }
+                            (Kind::JoyConL, false) => {
                                 "`sl sr` で SL+SR を押すと横持ちの 1 本として登録されます (横持ちの A は `down`)"
                             }
-                            Kind::JoyConR => {
+                            (Kind::JoyConR, false) => {
                                 "`sl sr` で SL+SR を押すと横持ちの 1 本として登録されます (横持ちの A は `x`)"
+                            }
+                            (_, true) => {
+                                "SL+SR を押すと横持ちの 1 本として登録されます (割り当て表のキーやボタンで操作します)"
                             }
                         };
                         log::info!("「持ちかた/順番を変える」画面では、{hint}");
@@ -350,6 +489,7 @@ impl App {
         match m {
             ConsoleMsg::Press(b) => self.procon.buttons.insert(b),
             ConsoleMsg::Release(b) => self.procon.buttons.remove(b),
+            ConsoleMsg::SetButtons(b) => self.procon.buttons = b,
             // 付いていない側のスティックは動かさない (0 のまま送る)
             ConsoleMsg::Stick { right: false, x, y } if self.kind.has_left_stick() => {
                 self.procon.left_stick = (x, y)
@@ -461,12 +601,10 @@ impl App {
 fn run(args: Args) -> Result<()> {
     let kind = args.kind;
     let dirs = setup::default_search_dirs();
-    let base = dirs.first().cloned().unwrap_or_else(|| PathBuf::from("."));
-    // Joy-Con はファイル名に種類を入れ、Pro Controller や左右を同時に動かしても混ざらないようにする
-    let suffix = match kind {
-        Kind::Pro => String::new(),
-        _ => format!("-{}", kind.slug()),
-    };
+    let base = base_dir();
+    let suffix = file_suffix(kind);
+    // 割り当てファイルの書き間違いは、ドングルに触る前に知らせる
+    let (mapping, map_path, _) = load_mapping(&args, &base)?;
     let log_path = (!args.no_log).then(|| {
         args.log_file
             .clone()
@@ -519,7 +657,17 @@ fn run(args: Args) -> Result<()> {
     }
     raise_timer_resolution();
     install_ctrl_handler(tx.clone());
-    console::spawn(tx, kind);
+    let ctx = console::Ctx {
+        kind,
+        mapping,
+        map_path,
+    };
+    let initial = if args.play {
+        vec![console::Action::WaitReady, console::Action::Play]
+    } else {
+        Vec::new()
+    };
+    console::spawn(tx, ctx, initial);
 
     let mut app = App {
         host,
@@ -532,8 +680,13 @@ fn run(args: Args) -> Result<()> {
         retry_at: None,
         attempts: 0,
         ready_announced: false,
+        auto_play: args.play,
     };
+    if args.play {
+        log::info!("Switch に認識されたら操作モードに入ります (中止は Ctrl+C)");
+    }
     let result = app.run(&rx);
+    play::restore_console();
     app.host.shutdown();
     log::logger().flush();
     result
@@ -553,6 +706,9 @@ fn main() {
             Ok(())
         }
         Cmd::List => list(),
+        Cmd::Map => show_map(&args),
+        Cmd::Assign => assign(&args),
+        Cmd::Inputs => inputs(&args),
         _ => run(args),
     };
     if let Err(e) = result {

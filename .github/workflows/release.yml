@@ -36,12 +36,7 @@ jobs:
 
       - name: Smoke test
         shell: pwsh
-        run: |
-          $exe = "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller.exe"
-          & $exe help
-          if ($LASTEXITCODE -ne 0) { throw "help が失敗しました" }
-          & $exe list
-          if ($LASTEXITCODE -ne 0) { throw "list が失敗しました" }
+        run: ./scripts/smoke-test.ps1 -Exe "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller.exe"
 
       - name: Publish release
         shell: pwsh
