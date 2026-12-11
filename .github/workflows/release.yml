@@ -1,0 +1,56 @@
+name: Release
+
+# v* のタグを push すると、Windows でテストとビルドを行い、zip を添付したリリースを作る。
+# Actions の画面から手動実行することもできる。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "リリースのタグ名 (例: v0.1.0)。タグが無ければ実行したコミットに作成します"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag name
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v[0-9A-Za-z.\-]+$') { throw "タグ名が不正です: $env:TAG" }
+
+      - name: Test
+        run: cargo test
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version $env:TAG
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller.exe"
+          & $exe help
+          if ($LASTEXITCODE -ne 0) { throw "help が失敗しました" }
+          & $exe list
+          if ($LASTEXITCODE -ne 0) { throw "list が失敗しました" }
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "dist/switch-bt-controller-$env:TAG-win64.zip"
+          $ghArgs = @($env:TAG, $zip, "$zip.sha256", "--title", $env:TAG, "--target", $env:GITHUB_SHA)
+          $notes = "release-notes/$env:TAG.md"
+          if (Test-Path $notes) { $ghArgs += @("--notes-file", $notes) } else { $ghArgs += "--generate-notes" }
+          gh release create @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "リリースの作成に失敗しました" }

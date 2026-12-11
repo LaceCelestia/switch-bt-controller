@@ -188,6 +188,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 Linux でも動きます (root 権限か udev ルールが必要。カーネルの btusb からドングルを切り離して使います)。
 
+配布用の zip は Windows 上で `scripts\package.ps1 -Version v0.1.0` を実行すると `dist` に作られます
+(Realtek のファームウェアは linux-firmware の固定コミットから取得し、ハッシュを照合します)。
+`v*` のタグを push すると、GitHub Actions (`.github/workflows/release.yml`) が同じ手順でビルドしてリリースを作成します。
+
 ## 謝辞・参考
 
 プロトコルの情報は以下に依っています。コードは独自実装です。

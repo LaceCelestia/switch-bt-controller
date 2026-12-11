@@ -2,3 +2,4 @@
 pairing.txt
 *.log
 /firmware/*.bin
+/dist
