@@ -18,6 +18,10 @@ jobs:
       - name: Test
         run: cargo test
 
+      # コンソールのキー入力のテストは、コンソールを開けない環境では省略される。どちらだったかをログに残す
+      - name: Console input test (verbose)
+        run: cargo test console_key_events -- --nocapture
+
       - name: Build
         run: cargo build --release
 
