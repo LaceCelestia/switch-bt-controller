@@ -19,6 +19,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force (Join-Path $stage "firmware"), (Join-Path $stage "examples") | Out-Null
 
 Copy-Item "target\release\switch-bt-controller.exe" $stage
+Copy-Item "target\release\switch-bt-controller-gui.exe" $stage
 Copy-Item "README.md" $stage
 Copy-Item "examples\*" (Join-Path $stage "examples")
 

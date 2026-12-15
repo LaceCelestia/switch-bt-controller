@@ -122,8 +122,9 @@ fn find_file(explicit: &Option<PathBuf>, dirs: &[PathBuf], name: &str) -> Option
 
 fn load_realtek_firmware(s: &Sync, v: &LocalVersion, opts: &Options) -> Result<()> {
     let Some((chip, project_id, prefix)) = realtek::rom_chip(v.lmp_subver, v.hci_rev) else {
-        log::warn!(
-            "Realtek 製チップ (lmp_subver=0x{:04X}, hci_rev=0x{:04X}) ですが、ファームウェアの扱いが分からない型番です。そのまま続行します",
+        // ファームウェアを読み込んだ後は、抜くか電源が切れるまで ROM とは別の版数を名乗る
+        log::debug!(
+            "Realtek 製チップ (lmp_subver=0x{:04X}, hci_rev=0x{:04X}) は ROM の状態ではないので、ファームウェアは読み込み済みとして続行します",
             v.lmp_subver,
             v.hci_rev
         );

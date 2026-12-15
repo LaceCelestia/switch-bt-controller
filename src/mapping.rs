@@ -283,7 +283,8 @@ impl Source {
         }
     }
 
-    fn is_keyboard(self) -> bool {
+    /// キーボードのキーか (そうでなければゲームパッド)。
+    pub fn is_keyboard(self) -> bool {
         self.class() == Class::Keyboard
     }
 
@@ -946,6 +947,31 @@ pad-deadzone = {deadzone}
         out.trim_end().to_string()
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// 割り当てに使われているキーの仮想キーコード。
+    pub fn keys(&self) -> Vec<u16> {
+        let mut keys: Vec<u16> = self
+            .bindings
+            .iter()
+            .filter_map(|(s, _)| match s {
+                Source::Key(vk) => Some(*vk),
+                _ => None,
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// 操作から、キーボード (keyboard = true) またはゲームパッドの割り当てを外す。
+    pub fn clear(&mut self, target: Target, keyboard: bool) {
+        self.bindings
+            .retain(|(s, t)| !(*t == target && s.is_keyboard() == keyboard));
+    }
+
     /// XInput 非対応パッドの入力を使っているか。
     pub fn uses_joy(&self) -> bool {
         self.bindings.iter().any(|(s, _)| s.class() == Class::Joy)
@@ -1448,6 +1474,13 @@ mod tests {
                 .iter()
                 .all(|s| *s != key("pad:a"))
         );
+        // 割り当てを外す
+        let mut cleared = map.clone();
+        cleared.clear(a, true);
+        assert_eq!(cleared.sources_of(a), vec![key("pad:a")]);
+        cleared.clear(a, false);
+        assert!(cleared.sources_of(a).is_empty());
+        assert!(map.keys().contains(&0x5A) && !map.keys().contains(&0x4C));
         // XInput 非対応パッドの入力もパッド同士として置き換える
         map.assign(key("joy:button2"), a);
         assert_eq!(map.sources_of(a), vec![key("z"), key("joy:button2")]);

@@ -1,7 +1,9 @@
 ﻿# ドングルが無くても確かめられる範囲で、exe が起動して動くことを確認する
-#   scripts\smoke-test.ps1 -Exe target\release\switch-bt-controller.exe
+#   scripts\smoke-test.ps1 -Exe target\release\switch-bt-controller.exe -Gui target\release\switch-bt-controller-gui.exe
 param(
-    [Parameter(Mandatory = $true)][string]$Exe
+    [Parameter(Mandatory = $true)][string]$Exe,
+    # 画面付き版の exe。指定すると、実際にウィンドウを出して一通り動かす確認も行う
+    [string]$Gui
 )
 $ErrorActionPreference = "Stop"
 # exe の出力 (UTF-8) を文字化けさせずに受け取る
@@ -42,5 +44,24 @@ try {
     if ($out.Trim().Length -eq 0) { throw "inputs が何も表示しませんでした" }
 } finally {
     Remove-Item -Recurse -Force $tmp
+}
+
+# 画面付き版: ウィンドウを出し、偽の接続で「接続 → 認識 → 切断」まで進めて自分で閉じる
+if ($Gui) {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sbc-smoke-gui-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        Write-Host "> switch-bt-controller-gui --self-test"
+        $guiPath = (Resolve-Path $Gui).Path
+        $p = Start-Process -FilePath $guiPath -ArgumentList @("--self-test", "--data-dir", "`"$tmp`"") -Wait -PassThru
+        $log = Join-Path $tmp "switch-bt-controller-gui.log"
+        if (Test-Path $log) { Get-Content -Encoding UTF8 $log | Write-Host }
+        if ($p.ExitCode -ne 0) { throw "画面付き版の起動確認が失敗しました (終了コード $($p.ExitCode))" }
+        if (-not (Test-Path (Join-Path $tmp "gui-settings.txt")) -and -not (Test-Path $log)) {
+            throw "画面付き版が何も書き出しませんでした"
+        }
+    } finally {
+        Remove-Item -Recurse -Force $tmp
+    }
 }
 Write-Host "起動確認 OK"

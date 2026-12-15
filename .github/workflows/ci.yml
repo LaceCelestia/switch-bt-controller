@@ -27,4 +27,4 @@ jobs:
 
       - name: Smoke test
         shell: pwsh
-        run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe
+        run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe -Gui target/release/switch-bt-controller-gui.exe

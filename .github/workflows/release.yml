@@ -36,7 +36,7 @@ jobs:
 
       - name: Smoke test
         shell: pwsh
-        run: ./scripts/smoke-test.ps1 -Exe "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller.exe"
+        run: ./scripts/smoke-test.ps1 -Exe "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller.exe" -Gui "dist/switch-bt-controller-$env:TAG-win64/switch-bt-controller-gui.exe"
 
       - name: Publish release
         shell: pwsh

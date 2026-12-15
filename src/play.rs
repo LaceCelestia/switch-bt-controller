@@ -88,7 +88,7 @@ impl PadNotice {
 }
 
 /// 状態の変化分だけメインループへ送る。送れなかったら false。
-fn send_state(tx: &Sender<Msg>, kind: Kind, prev: Option<PadState>, now: PadState) -> bool {
+pub fn send_state(tx: &Sender<Msg>, kind: Kind, prev: Option<PadState>, now: PadState) -> bool {
     let send = |m: ConsoleMsg| tx.send(Msg::Console(m)).is_ok();
     if prev.map(|p| p.buttons) != Some(now.buttons) && !send(ConsoleMsg::SetButtons(now.buttons)) {
         return false;

@@ -7,8 +7,9 @@
 //!
 //! (SCO 用の isochronous は interface 1 にあるが使わない)
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -52,6 +53,41 @@ pub fn describe(info: &DeviceInfo) -> String {
     s
 }
 
+/// このツールから開ける状態か。Windows ではドライバが WinUSB に置き換えられているもの。
+/// PC 内蔵の Bluetooth などは Windows のドライバのままなので false になる。
+pub fn is_usable(info: &DeviceInfo) -> bool {
+    #[cfg(windows)]
+    {
+        info.driver()
+            .is_some_and(|d| d.eq_ignore_ascii_case("winusb"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = info;
+        true
+    }
+}
+
+/// ドングルの指定が無いときに使うものを選ぶ。usable は見つかった各デバイスが開ける状態か。
+/// 開けるものがちょうど 1 個ならそれ、開けるものが無くてもデバイスが 1 個だけならそれ
+/// (開くときに「WinUSB に置き換えてください」と案内する)。
+pub fn auto_select(usable: &[bool]) -> Result<usize, String> {
+    let ready: Vec<usize> = (0..usable.len()).filter(|i| usable[*i]).collect();
+    match (usable.len(), ready.as_slice()) {
+        (0, _) => Err("Bluetooth USB ドングルが見つかりません (`list` で確認してください)".into()),
+        (_, [only]) => Ok(*only),
+        (1, _) => Ok(0),
+        (_, []) => Err(
+            "Bluetooth USB デバイスが複数あり、WinUSB に置き換えたものがありません。専用にするドングルを Zadig で WinUSB に置き換えてください (`list` で一覧表示)"
+                .into(),
+        ),
+        _ => Err(
+            "使える Bluetooth USB ドングルが複数あります。--device VID:PID で指定してください (`list` で一覧表示)"
+                .into(),
+        ),
+    }
+}
+
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     Ok(nusb::list_devices()
         .wait()
@@ -72,6 +108,20 @@ pub fn parse_vid_pid(s: &str) -> Option<(u16, u16)> {
 pub struct UsbTransport {
     iface: nusb::Interface,
     bulk_out: Mutex<nusb::Endpoint<Bulk, Out>>,
+    /// 受信スレッドを止める合図
+    stop: Arc<AtomicBool>,
+    readers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for UsbTransport {
+    /// 受信スレッドが終わるのを待つ。エンドポイントを握ったままだとドングルが開いたままになり、
+    /// 同じプロセスからつなぎ直せない (画面付き版の「切断」→「接続」)。
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl UsbTransport {
@@ -83,16 +133,9 @@ impl UsbTransport {
                 .find(|d| d.vendor_id() == v && d.product_id() == p)
                 .ok_or_else(|| anyhow!("{v:04X}:{p:04X} の Bluetooth デバイスが見つかりません"))?,
             None => {
-                let mut it = devices.into_iter();
-                let first = it.next().ok_or_else(|| {
-                    anyhow!("Bluetooth USB ドングルが見つかりません (`list` で確認してください)")
-                })?;
-                if it.next().is_some() {
-                    bail!(
-                        "Bluetooth USB デバイスが複数あります。--device VID:PID で専用ドングルを指定してください (`list` で一覧表示)"
-                    );
-                }
-                first
+                let index = auto_select(&devices.iter().map(is_usable).collect::<Vec<_>>())
+                    .map_err(|e| anyhow!(e))?;
+                devices.into_iter().nth(index).expect("index is in range")
             }
         };
         log::info!("USB デバイス: {}", describe(&info));
@@ -136,12 +179,17 @@ impl UsbTransport {
         let ep_acl_in = iface.endpoint::<Bulk, In>(acl_in)?;
         let bulk_out = iface.endpoint::<Bulk, Out>(acl_out)?;
 
-        spawn_reader(ep_evt, tx.clone(), Kind::Event);
-        spawn_reader(ep_acl_in, tx, Kind::Acl);
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers = vec![
+            spawn_reader(ep_evt, tx.clone(), Kind::Event, stop.clone()),
+            spawn_reader(ep_acl_in, tx, Kind::Acl, stop.clone()),
+        ];
 
         Ok(UsbTransport {
             iface,
             bulk_out: Mutex::new(bulk_out),
+            stop,
+            readers,
         })
     }
 }
@@ -217,7 +265,9 @@ fn spawn_reader<T: nusb::transfer::BulkOrInterrupt + Send + 'static>(
     mut ep: nusb::Endpoint<T, In>,
     tx: Sender<Msg>,
     kind: Kind,
-) where
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()>
+where
     nusb::Endpoint<T, In>: Send,
 {
     thread::Builder::new()
@@ -237,9 +287,16 @@ fn spawn_reader<T: nusb::transfer::BulkOrInterrupt + Send + 'static>(
                 buf: Vec::new(),
             };
             loop {
-                let Some(c) = ep.wait_next_complete(Duration::from_secs(3600)) else {
+                // 止める合図を見られるよう、短い間隔で待ち直す
+                let Some(c) = ep.wait_next_complete(Duration::from_millis(100)) else {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     continue;
                 };
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Err(e) = c.status {
                     let _ = tx.send(Msg::Hci(Incoming::Error(format!("USB 受信エラー: {e}"))));
                     return;
@@ -264,12 +321,28 @@ fn spawn_reader<T: nusb::transfer::BulkOrInterrupt + Send + 'static>(
                 ep.submit(buf);
             }
         })
-        .expect("thread spawn");
+        .expect("thread spawn")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_only_usable_dongle() {
+        // 内蔵 Bluetooth (Windows のドライバのまま) と専用ドングル (WinUSB)
+        assert_eq!(auto_select(&[false, true]), Ok(1));
+        assert_eq!(auto_select(&[true]), Ok(0));
+        // 1 個だけなら、まだ置き換えていなくても選ぶ (開くときに案内が出る)
+        assert_eq!(auto_select(&[false]), Ok(0));
+        assert!(auto_select(&[]).unwrap_err().contains("見つかりません"));
+        assert!(auto_select(&[false, false]).unwrap_err().contains("Zadig"));
+        assert!(
+            auto_select(&[true, false, true])
+                .unwrap_err()
+                .contains("--device")
+        );
+    }
 
     #[test]
     fn reassemble_split_event() {

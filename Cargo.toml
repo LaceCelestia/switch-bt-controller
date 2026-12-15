@@ -1,13 +1,39 @@
 [package]
 name = "switch-bt-controller"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Windows から Nintendo Switch を Bluetooth の Pro Controller / Joy-Con として操作する CLI"
+description = "Windows から Nintendo Switch を Bluetooth の Pro Controller / Joy-Con として操作するツール"
+rust-version = "1.95"
+default-run = "switch-bt-controller"
+
+[features]
+default = ["gui"]
+# 画面付き版 (switch-bt-controller-gui)。コマンドライン版だけなら --no-default-features で外せる
+gui = ["dep:eframe", "dep:egui_system_font_provider"]
+
+[[bin]]
+name = "switch-bt-controller"
+path = "src/main.rs"
+
+[[bin]]
+name = "switch-bt-controller-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
 
 [dependencies]
 anyhow = "1.0.105"
 log = { version = "0.4", features = ["std"] }
 nusb = "0.2.9"
+eframe = { version = "0.38", optional = true, default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wgpu",
+    "x11",
+] }
+egui_system_font_provider = { version = "0.38", optional = true }
+
+[dev-dependencies]
+egui_kittest = "0.38"
 
 [profile.release]
 opt-level = 2

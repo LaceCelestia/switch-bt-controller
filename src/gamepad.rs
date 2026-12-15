@@ -77,6 +77,12 @@ pub struct Gamepads {
     next_scan: Instant,
 }
 
+impl Default for Gamepads {
+    fn default() -> Gamepads {
+        Gamepads::new()
+    }
+}
+
 impl Gamepads {
     pub fn new() -> Gamepads {
         Gamepads {
