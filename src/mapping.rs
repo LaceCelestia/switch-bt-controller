@@ -87,10 +87,13 @@ pub enum Source {
     JoyPov(Dir),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
+/// 入力の出どころ。割り当ては出どころごとに 1 組ずつ持てる。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
     Keyboard,
+    /// XInput 対応のゲームパッド (Xbox 系)
     Pad,
+    /// XInput 非対応のゲームパッド (DualSense など)
     Joy,
 }
 
@@ -273,7 +276,7 @@ impl Source {
         }
     }
 
-    fn class(self) -> Class {
+    pub fn class(self) -> Class {
         match self {
             Source::Key(_) => Class::Keyboard,
             Source::PadButton(_) | Source::PadTrigger { .. } | Source::PadStick { .. } => {
@@ -770,6 +773,59 @@ pad:lt = r
 pad:rt = zr
 ";
 
+/// XInput 非対応パッドの既定の割り当てで使う、Xbox 配列の入力に当たる入力。
+/// DualSense / DUALSHOCK 4 を Windows 標準のドライバーで読んだときの並びに合わせてある
+/// (ボタン 1 から順に □ × ○ △ L1 R1 L2 R2 Create Options L3 R3 PS タッチパッド、
+/// 左スティックが X / Y 軸、右スティックが Z / R 軸)。位置が同じボタン同士を対応させる。
+const JOY_LAYOUT: &[(&str, &str)] = &[
+    ("pad:lstick-up", "joy:y-"),
+    ("pad:lstick-down", "joy:y+"),
+    ("pad:lstick-left", "joy:x-"),
+    ("pad:lstick-right", "joy:x+"),
+    ("pad:rstick-up", "joy:r-"),
+    ("pad:rstick-down", "joy:r+"),
+    ("pad:rstick-left", "joy:z-"),
+    ("pad:rstick-right", "joy:z+"),
+    ("pad:dpad-up", "joy:pov-up"),
+    ("pad:dpad-down", "joy:pov-down"),
+    ("pad:dpad-left", "joy:pov-left"),
+    ("pad:dpad-right", "joy:pov-right"),
+    ("pad:a", "joy:button2"),
+    ("pad:b", "joy:button3"),
+    ("pad:x", "joy:button1"),
+    ("pad:y", "joy:button4"),
+    ("pad:lb", "joy:button5"),
+    ("pad:rb", "joy:button6"),
+    ("pad:lt", "joy:button7"),
+    ("pad:rt", "joy:button8"),
+    ("pad:back", "joy:button9"),
+    ("pad:start", "joy:button10"),
+    ("pad:ls", "joy:button11"),
+    ("pad:rs", "joy:button12"),
+    ("pad:guide", "joy:button13"),
+];
+
+/// Xbox 配列のパッド向けの既定の割り当てを、XInput 非対応パッド向けに書き直す。
+fn joy_defaults(pad: &str, kind: Kind) -> String {
+    let mut out = String::new();
+    for line in pad.lines() {
+        let Some((source, targets)) = line.split_once(" = ") else {
+            continue;
+        };
+        let joy = JOY_LAYOUT
+            .iter()
+            .find(|(p, _)| *p == source)
+            .map(|(_, j)| *j)
+            .expect("既定の割り当てに使う入力はすべて対応表にある");
+        out.push_str(&format!("{joy} = {targets}\n"));
+    }
+    // Xbox 配列には無いタッチパッドの押し込みは、キャプチャーボタンにする
+    if Buttons::lookup("capture", kind).is_ok() {
+        out.push_str("joy:button14 = capture\n");
+    }
+    out
+}
+
 /// 割り当てファイルの文字コードを解釈する (UTF-8、または PowerShell のリダイレクトで作られる UTF-16LE)。
 pub fn decode_text(bytes: &[u8]) -> Result<String, String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -793,7 +849,8 @@ impl Mapping {
             (Kind::JoyConL, true) => (KEYS_L_SIDEWAYS, PAD_L_SIDEWAYS),
             (Kind::JoyConR, true) => (KEYS_R_SIDEWAYS, PAD_R_SIDEWAYS),
         };
-        Mapping::parse(&format!("{keys}{pad}"), kind).expect("既定の割り当ては正しい")
+        let joy = joy_defaults(pad, kind);
+        Mapping::parse(&format!("{keys}{pad}{joy}"), kind).expect("既定の割り当ては正しい")
     }
 
     /// 割り当てファイルの内容を読む。書かれていない入力には何も割り当てない。
@@ -872,7 +929,8 @@ impl Mapping {
 # 書き方:  入力 = 操作      (# 以降はコメント。行を消すとその割り当ては無くなります)
 #   入力  キーボード: a-z 0-9 up down left right space enter shift ctrl alt f1-f12 など
 #         pad:名前   XInput 対応のゲームパッド (pad:a pad:lb pad:lt pad:lstick-up pad:dpad-up など)
-#         joy:名前   それ以外のゲームパッド (joy:button1 joy:x+ joy:pov-up など)
+#         joy:名前   それ以外のゲームパッド (joy:button1 joy:x+ joy:pov-up など。
+#                    既定の割り当ては DualSense / DUALSHOCK 4 の並びです)
 #   操作  {buttons}
 #         {sticks}
 #         空白で区切って複数書くと同時押しになります (例: z = zl zr)
@@ -901,8 +959,8 @@ pad-deadzone = {deadzone}
         );
         for (title, class) in [
             ("キーボード", Class::Keyboard),
-            ("ゲームパッド (XInput)", Class::Pad),
-            ("ゲームパッド (XInput 非対応)", Class::Joy),
+            ("ゲームパッド (XInput 対応、Xbox 系)", Class::Pad),
+            ("ゲームパッド (XInput 非対応、DualSense など)", Class::Joy),
         ] {
             let lines = self.lines(class);
             if lines.is_empty() {
@@ -926,11 +984,17 @@ pad-deadzone = {deadzone}
     /// 割り当ての一覧 (画面表示用)。
     pub fn describe(&self) -> String {
         let mut out = String::new();
-        for (title, classes, columns, width) in [
-            ("キーボード", &[Class::Keyboard][..], 3, 24),
-            ("ゲームパッド", &[Class::Pad, Class::Joy][..], 2, 36),
+        for (title, class, columns, width) in [
+            ("キーボード", Class::Keyboard, 3, 24),
+            ("ゲームパッド (Xbox 系)", Class::Pad, 2, 36),
+            (
+                "ゲームパッド (DualSense など、Xbox 系以外)",
+                Class::Joy,
+                2,
+                36,
+            ),
         ] {
-            let lines: Vec<String> = classes.iter().flat_map(|c| self.lines(*c)).collect();
+            let lines = self.lines(class);
             if lines.is_empty() {
                 continue;
             }
@@ -966,10 +1030,10 @@ pad-deadzone = {deadzone}
         keys
     }
 
-    /// 操作から、キーボード (keyboard = true) またはゲームパッドの割り当てを外す。
-    pub fn clear(&mut self, target: Target, keyboard: bool) {
+    /// 操作から、その出どころ (キーボード、Xbox 系パッド、それ以外のパッド) の割り当てを外す。
+    pub fn clear(&mut self, target: Target, class: Class) {
         self.bindings
-            .retain(|(s, t)| !(*t == target && s.is_keyboard() == keyboard));
+            .retain(|(s, t)| !(*t == target && s.class() == class));
     }
 
     /// XInput 非対応パッドの入力を使っているか。
@@ -994,19 +1058,19 @@ pad-deadzone = {deadzone}
     }
 
     /// 操作に入力を割り当て直す。
-    /// その入力に付いていた割り当てと、同じ種類の機器 (キーボード同士・パッド同士) から
-    /// その操作への割り当ては外す。キーボードとパッドの割り当ては両立する。
+    /// その入力に付いていた割り当てと、出どころが同じ入力 (キーボード同士、Xbox 系パッド同士、
+    /// それ以外のパッド同士) からその操作への割り当ては外す。出どころの違う割り当ては両立する。
     pub fn assign(&mut self, source: Source, target: Target) {
-        self.bindings.retain(|(s, t)| {
-            *s != source && !(*t == target && s.is_keyboard() == source.is_keyboard())
-        });
+        self.bindings
+            .retain(|(s, t)| *s != source && !(*t == target && s.class() == source.class()));
         self.bindings.push((source, target));
     }
 
     /// 入力からコントローラーの状態を求める。
     pub fn state(&self, inp: &Inputs) -> PadState {
         let mut buttons = Buttons::default();
-        let mut axes = [(0.0f32, 0.0f32); 2];
+        // スティックごとの、右・左・上・下へ倒す強さ
+        let mut tilt = [[0.0f32; 4]; 2];
         for &(source, target) in &self.bindings {
             let v = source.value(inp, self.deadzone);
             if v <= 0.0 {
@@ -1019,16 +1083,22 @@ pad-deadzone = {deadzone}
                     }
                 }
                 Target::Stick { right, dir } => {
-                    let (dx, dy) = dir.vector();
-                    let a = &mut axes[right as usize];
-                    a.0 += dx * v;
-                    a.1 += dy * v;
+                    // 同じ方向に複数の入力が重なったら、強い方を採る
+                    // (同じパッドが 2 通りに見えていても、倒した量が 2 倍にならない)
+                    let slot = match dir {
+                        Dir::Right => 0,
+                        Dir::Left => 1,
+                        Dir::Up => 2,
+                        Dir::Down => 3,
+                    };
+                    let t = &mut tilt[right as usize][slot];
+                    *t = t.max(v);
                 }
             }
         }
         // 反対方向の同時押しは打ち消し合う。斜めは円周上に収める。
-        let stick = |(x, y): (f32, f32)| {
-            let (x, y) = (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+        let stick = |t: [f32; 4]| {
+            let (x, y) = (t[0] - t[1], t[2] - t[3]);
             let mag = x.hypot(y);
             if mag > 1.0 {
                 (x / mag, y / mag)
@@ -1038,8 +1108,8 @@ pad-deadzone = {deadzone}
         };
         PadState {
             buttons,
-            left: stick(axes[0]),
-            right: stick(axes[1]),
+            left: stick(tilt[0]),
+            right: stick(tilt[1]),
         }
     }
 }
@@ -1153,7 +1223,7 @@ mod tests {
             for sideways in [false, true] {
                 let map = Mapping::default_for(kind, sideways);
                 assert!(!map.bindings.is_empty());
-                assert!(!map.uses_joy());
+                assert!(map.uses_joy());
                 assert!(map.describe().contains("キーボード"));
                 assert!(map.describe().contains("ゲームパッド"));
                 // 保存した内容を読み直すと同じ割り当てになる
@@ -1295,6 +1365,95 @@ mod tests {
             ..PadSnapshot::default()
         }));
         assert_eq!(s.buttons, btn("x", Kind::Pro));
+    }
+
+    #[test]
+    fn dualsense_works_with_the_default_mapping() {
+        let map = Mapping::default_for(Kind::Pro, false);
+        let joy = |j: JoySnapshot| {
+            map.state(&Inputs {
+                joy: Some(j),
+                ..Inputs::default()
+            })
+        };
+        // 何も触っていない状態。L2 / R2 のアナログ値 (U / V 軸) は中立が端にある
+        let rest = JoySnapshot {
+            axes: [0.0, 0.0, 0.0, 0.0, -1.0, -1.0],
+            ..JoySnapshot::default()
+        };
+        assert_eq!(joy(rest), PadState::default());
+        // ボタン番号は 1 から □ × ○ △ L1 R1 L2 R2 Create Options L3 R3 PS タッチパッド。
+        // 右側の 4 つは、位置が同じボタンになる (○ = A、× = B、□ = Y、△ = X)
+        for (number, name) in [
+            (1, "y"),
+            (2, "b"),
+            (3, "a"),
+            (4, "x"),
+            (5, "l"),
+            (6, "r"),
+            (7, "zl"),
+            (8, "zr"),
+            (9, "minus"),
+            (10, "plus"),
+            (11, "lstick"),
+            (12, "rstick"),
+            (13, "home"),
+            (14, "capture"),
+        ] {
+            let s = joy(JoySnapshot {
+                buttons: 1 << (number - 1),
+                ..rest
+            });
+            assert_eq!(s.buttons, btn(name, Kind::Pro), "ボタン {number}");
+            assert_eq!((s.left, s.right), ((0.0, 0.0), (0.0, 0.0)));
+        }
+        // 左スティックは X / Y 軸、右スティックは Z / R 軸。Y と R は値が小さい側が上
+        let s = joy(JoySnapshot {
+            axes: [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0],
+            ..rest
+        });
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(close(s.left, (-d, d)), "{:?}", s.left);
+        assert!(close(s.right, (d, -d)), "{:?}", s.right);
+        assert_eq!(s.buttons, Buttons::default());
+        // 方向キーはハットスイッチ
+        let s = joy(JoySnapshot {
+            pov: Some((1, -1)),
+            ..rest
+        });
+        let mut want = btn("right", Kind::Pro);
+        want.insert(btn("down", Kind::Pro));
+        assert_eq!(s.buttons, want);
+        // Xbox 系パッドの既定の割り当てはそのまま (B の位置が A)
+        let s = map.state(&pad(PadSnapshot {
+            buttons: 0x2000,
+            ..PadSnapshot::default()
+        }));
+        assert_eq!(s.buttons, btn("a", Kind::Pro));
+
+        // Joy-Con の既定にも、同じ並びで入っている
+        let left = Mapping::default_for(Kind::JoyConL, false);
+        let s = left.state(&Inputs {
+            joy: Some(JoySnapshot {
+                buttons: 1 << 4 | 1 << 13,
+                axes: [0.0, 1.0, 0.0, 0.0, -1.0, -1.0],
+                ..JoySnapshot::default()
+            }),
+            ..Inputs::default()
+        });
+        let mut want = btn("l", Kind::JoyConL);
+        want.insert(btn("capture", Kind::JoyConL));
+        assert_eq!(s.buttons, want);
+        assert!(close(s.left, (0.0, -1.0)));
+        let right = Mapping::default_for(Kind::JoyConR, true);
+        let s = right.state(&Inputs {
+            joy: Some(JoySnapshot {
+                buttons: 1 << 2,
+                ..rest
+            }),
+            ..Inputs::default()
+        });
+        assert_eq!(s.buttons, btn("x", Kind::JoyConR));
     }
 
     #[test]
@@ -1461,29 +1620,47 @@ mod tests {
         let mut map = Mapping::default_for(Kind::Pro, false);
         let a = Target::Button(btn("a", Kind::Pro));
         let key = |n: &str| Source::parse(n).unwrap();
-        assert_eq!(map.sources_of(a), vec![key("l"), key("pad:b")]);
+        // 既定では、位置が同じボタン (Xbox 系の B、DualSense の ○) が A になる
+        assert_eq!(
+            map.sources_of(a),
+            vec![key("l"), key("pad:b"), key("joy:button3")]
+        );
         // キーを割り当て直すと、前のキーは外れるがパッドの割り当ては残る
         map.assign(key("z"), a);
-        assert_eq!(map.sources_of(a), vec![key("pad:b"), key("z")]);
+        assert_eq!(
+            map.sources_of(a),
+            vec![key("pad:b"), key("joy:button3"), key("z")]
+        );
         assert_eq!(map.state(&keys(&["l"])), PadState::default());
         // 別の操作に使われていた入力を割り当てると、元の操作からは外れる
         map.assign(key("pad:a"), a);
-        assert_eq!(map.sources_of(a), vec![key("z"), key("pad:a")]);
+        assert_eq!(
+            map.sources_of(a),
+            vec![key("joy:button3"), key("z"), key("pad:a")]
+        );
         assert!(
             map.sources_of(Target::Button(btn("b", Kind::Pro)))
                 .iter()
                 .all(|s| *s != key("pad:a"))
         );
-        // 割り当てを外す
+        // Xbox 系以外のパッドの割り当ては、Xbox 系パッドの割り当てとは別に持つ
+        map.assign(key("joy:button2"), a);
+        assert_eq!(
+            map.sources_of(a),
+            vec![key("z"), key("pad:a"), key("joy:button2")]
+        );
+        // 割り当てを外す (出どころごと)
         let mut cleared = map.clone();
-        cleared.clear(a, true);
+        cleared.clear(a, Class::Keyboard);
+        assert_eq!(
+            cleared.sources_of(a),
+            vec![key("pad:a"), key("joy:button2")]
+        );
+        cleared.clear(a, Class::Joy);
         assert_eq!(cleared.sources_of(a), vec![key("pad:a")]);
-        cleared.clear(a, false);
+        cleared.clear(a, Class::Pad);
         assert!(cleared.sources_of(a).is_empty());
         assert!(map.keys().contains(&0x5A) && !map.keys().contains(&0x4C));
-        // XInput 非対応パッドの入力もパッド同士として置き換える
-        map.assign(key("joy:button2"), a);
-        assert_eq!(map.sources_of(a), vec![key("z"), key("joy:button2")]);
         // 保存して読み直しても同じ割り当て (並び順は機器ごとにまとめ直される)
         let reloaded = Mapping::parse(&map.to_text(), Kind::Pro).unwrap();
         assert_eq!(reloaded.to_text(), map.to_text());

@@ -33,11 +33,14 @@ switch-bt-controller-gui: 画面付き版。オプション無しで起動して
 動作確認用のオプション:
   --fake-engine     ドングルも Switch も使わず、接続の進み方だけをまねる
   --self-test       画面を出して一通り動かし、自動で閉じる (成功なら終了コード 0)
+  --fake-pad NAME   そのゲームパッド (dualsense または dualshock4) がつながっているものとして表示する
   --data-dir PATH   設定・割り当て・ログを置く場所 (既定は exe と同じ場所)";
 
 struct Args {
     fake_engine: bool,
     self_test: bool,
+    /// つながっているものとして扱うパッドの (VID, PID)
+    fake_pad: Option<(u16, u16)>,
     data_dir: Option<PathBuf>,
 }
 
@@ -45,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         fake_engine: false,
         self_test: false,
+        fake_pad: None,
         data_dir: None,
     };
     let mut it = std::env::args().skip(1);
@@ -52,6 +56,17 @@ fn parse_args() -> Result<Args, String> {
         match a.as_str() {
             "--fake-engine" => args.fake_engine = true,
             "--self-test" => args.self_test = true,
+            "--fake-pad" => {
+                args.fake_pad = Some(match it.next().as_deref() {
+                    Some("dualsense") => (0x054C, 0x0CE6),
+                    Some("dualshock4") => (0x054C, 0x09CC),
+                    _ => {
+                        return Err(format!(
+                            "--fake-pad には dualsense か dualshock4 を指定してください\n\n{USAGE}"
+                        ));
+                    }
+                });
+            }
             "--data-dir" => {
                 let dir = it.next().ok_or("--data-dir には場所を指定してください")?;
                 args.data_dir = Some(PathBuf::from(dir));
@@ -200,6 +215,7 @@ fn main() {
     let passed = Arc::new(AtomicBool::new(false));
     let received = Arc::new(Mutex::new(Vec::new()));
     let fake = args.fake_engine || args.self_test;
+    let fake_pad = args.fake_pad;
     let starter: Starter = if fake {
         let (received, step) = (
             received.clone(),
@@ -242,7 +258,7 @@ fn main() {
             setup_style(&cc.egui_ctx);
             let mut app = GuiApp::new(base, logs, starter, lister);
             app.self_test = self_test;
-            worker::spawn(app.shared());
+            worker::spawn(app.shared(), fake_pad);
             Ok(Box::new(app))
         }),
     );

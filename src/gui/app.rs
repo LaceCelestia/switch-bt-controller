@@ -9,8 +9,9 @@ use eframe::egui::{self, Color32, RichText};
 
 use switch_bt_controller::engine::{Hints, Options, Phase, Start, Status};
 use switch_bt_controller::files;
+use switch_bt_controller::gamepad::JoyModel;
 use switch_bt_controller::logger::LogLines;
-use switch_bt_controller::mapping::{self, Dir, Mapping, PadState, Source, Target};
+use switch_bt_controller::mapping::{self, Class, Dir, Mapping, PadState, Source, Target};
 use switch_bt_controller::msg::ConsoleMsg;
 use switch_bt_controller::procon::{Buttons, Kind};
 use switch_bt_controller::usb;
@@ -137,6 +138,10 @@ struct View {
     active: Vec<Source>,
     state: PadState,
     pad_label: Option<String>,
+    /// ゲームパッドの列に出す割り当ての種類
+    pad_class: Class,
+    /// Xbox 系以外のパッドの機種 (ボタンの呼び名を合わせる)
+    joy_model: JoyModel,
 }
 
 pub struct GuiApp {
@@ -198,6 +203,15 @@ fn split_targets(kind: Kind) -> (Vec<Target>, Vec<Target>) {
 }
 
 /// その操作が今 Switch へ送られているか。
+/// 割り当て表のゲームパッドの列の見出し。どのパッドの割り当てを出しているかを添える。
+fn pad_column_title(view: &View) -> &'static str {
+    match (view.pad_class, view.joy_model.name()) {
+        (Class::Joy, Some(name)) => name,
+        (Class::Joy, None) => "パッド (その他)",
+        _ => "パッド (Xbox 系)",
+    }
+}
+
 fn target_active(state: &PadState, target: Target) -> bool {
     match target {
         Target::Button(b) => (0..3).all(|i| state.buttons.0[i] & b.0[i] == b.0[i]),
@@ -225,7 +239,11 @@ fn key_hint(mapping: &Mapping, name: &str) -> String {
         .into_iter()
         .find(|s| s.is_keyboard())
     {
-        Some(s) => format!("{} ({})", target_label(target), source_label(s)),
+        Some(s) => format!(
+            "{} ({})",
+            target_label(target),
+            source_label(s, JoyModel::Other)
+        ),
         None => target_label(target),
     }
 }
@@ -497,6 +515,8 @@ impl GuiApp {
                 active: sh.active.clone(),
                 state: sh.state,
                 pad_label: sh.pad_label.clone(),
+                pad_class: sh.pad_class,
+                joy_model: sh.joy_ids.map_or(JoyModel::Other, JoyModel::from_ids),
             }
         };
         egui::Panel::top("connection")
@@ -797,7 +817,7 @@ impl GuiApp {
                 for (title, width) in [
                     ("Switch の操作", label_width),
                     ("キーボード", cell_width),
-                    ("ゲームパッド", cell_width),
+                    (pad_column_title(view), cell_width),
                 ] {
                     text(
                         ui,
@@ -821,11 +841,16 @@ impl GuiApp {
 
     /// 割り当て表の 1 マス。
     fn cell(&mut self, ui: &mut egui::Ui, view: &View, target: Target, keyboard: bool, width: f32) {
+        let class = if keyboard {
+            Class::Keyboard
+        } else {
+            view.pad_class
+        };
         let sources: Vec<Source> = view
             .mapping
             .sources_of(target)
             .into_iter()
-            .filter(|s| s.is_keyboard() == keyboard)
+            .filter(|s| s.class() == class)
             .collect();
         let capturing = self.capture == Some((target, keyboard));
         let pressed = sources.iter().any(|s| view.active.contains(s));
@@ -841,7 +866,7 @@ impl GuiApp {
         } else {
             sources
                 .iter()
-                .map(|s| source_label(*s))
+                .map(|s| source_label(*s, view.joy_model))
                 .collect::<Vec<_>>()
                 .join(" / ")
         };
@@ -874,7 +899,7 @@ impl GuiApp {
         }
         if response.secondary_clicked() {
             self.cancel_capture();
-            self.edit_mapping(|m| m.clear(target, keyboard));
+            self.edit_mapping(|m| m.clear(target, class));
         }
     }
 
@@ -1033,6 +1058,15 @@ impl GuiApp {
             }
             // 切断して元に戻ること
             2 if self.session.is_none() => {
+                let (poll_max, pad) = {
+                    let sh = self.shared.lock().unwrap();
+                    (sh.poll_max, sh.pad_label.clone())
+                };
+                log::info!(
+                    "self-test: pad-poll-max={:.1}ms pad={}",
+                    poll_max.as_secs_f64() * 1000.0,
+                    pad.as_deref().unwrap_or("none")
+                );
                 log::info!("self-test: ok");
                 test.passed.store(true, Ordering::Relaxed);
                 test.stage = 9;

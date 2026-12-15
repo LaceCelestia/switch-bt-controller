@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use switch_bt_controller::gamepad::Gamepads;
+use switch_bt_controller::gamepad::{Gamepads, JoyModel, PadPoll};
 use switch_bt_controller::mapping::{
-    self, Inputs, Mapping, PadState, PressDetector, Source, VK_ESCAPE,
+    self, Class, Inputs, JoySnapshot, Mapping, PadState, PressDetector, Source, VK_ESCAPE,
 };
 use switch_bt_controller::msg::Msg;
 use switch_bt_controller::play;
@@ -41,6 +41,13 @@ pub struct Shared {
     pub state: PadState,
     /// 使っているゲームパッドの説明
     pub pad_label: Option<String>,
+    /// 割り当て表のゲームパッドの列に出す割り当ての種類。
+    /// つながっているパッドに合わせ、Xbox 系とそれ以外が両方つながっていれば最後に操作した方
+    pub pad_class: Class,
+    /// 最後につながっていた Xbox 系以外のパッドの (VID, PID)。ボタンの呼び名を選ぶのに使う
+    pub joy_ids: Option<(u16, u16)>,
+    /// ゲームパッドの読み取りに掛かった時間の最大 (動作確認用)
+    pub poll_max: Duration,
     /// 本体へ入力を送る口。接続していない間は None
     pub engine: Option<Sender<Msg>>,
     /// この値が変わったら、状態をすべて送り直す
@@ -64,6 +71,9 @@ impl Shared {
             active: Vec::new(),
             state: PadState::default(),
             pad_label: None,
+            pad_class: Class::Pad,
+            joy_ids: None,
+            poll_max: Duration::ZERO,
             engine: None,
             engine_gen: 0,
             taps: Vec::new(),
@@ -79,8 +89,6 @@ impl Shared {
 pub struct Scan {
     /// 読むキー (仮想キーコード)
     pub keys: Vec<u16>,
-    /// XInput 非対応パッドも探す
-    pub want_joy: bool,
     pub background: bool,
     /// この読み取りを決めたときの「押して割り当て」の状態
     pub capture: Option<bool>,
@@ -104,7 +112,6 @@ impl Scan {
         }
         Scan {
             keys,
-            want_joy: sh.mapping.uses_joy() || sh.capture == Some(false),
             background: sh.background_keys,
             capture: sh.capture,
         }
@@ -120,6 +127,20 @@ pub struct Worker {
     generation: u64,
     /// 割り当てたばかりの入力。離されるまで Switch へは何も送らない
     muted: Option<Source>,
+    /// 前回押されていたゲームパッドの入力
+    pad_active: Vec<Source>,
+}
+
+/// 割り当て表のゲームパッドの列に、どちらの種類のパッドの割り当てを出すか。
+/// 片方だけつながっていればそのパッド。両方つながっていれば、新しく押された方に切り替える。
+/// どちらもつながっていなければ、前のまま。
+fn pad_class(current: Class, inputs: &Inputs, pressed: &[Source]) -> Class {
+    match (inputs.pad.is_some(), inputs.joy.is_some()) {
+        (true, false) => Class::Pad,
+        (false, true) => Class::Joy,
+        (true, true) => pressed.last().map_or(current, |s| s.class()),
+        (false, false) => current,
+    }
 }
 
 impl Worker {
@@ -127,6 +148,20 @@ impl Worker {
         let deadzone = sh.mapping.deadzone;
         sh.active = mapping::active_sources(inputs, deadzone);
         sh.ticks += 1;
+
+        let pad_active: Vec<Source> = sh
+            .active
+            .iter()
+            .copied()
+            .filter(|s| !s.is_keyboard())
+            .collect();
+        let pressed: Vec<Source> = pad_active
+            .iter()
+            .copied()
+            .filter(|s| !self.pad_active.contains(s))
+            .collect();
+        sh.pad_class = pad_class(sh.pad_class, inputs, &pressed);
+        self.pad_active = pad_active;
 
         let capturing = sh.capture.is_some();
         match sh.capture {
@@ -244,7 +279,9 @@ fn read_keys(scan: &Scan, shared: &Mutex<Shared>) -> HashSet<u16> {
 }
 
 /// 入力スレッドを始める。`Shared::quit` を立てると終わる。
-pub fn spawn(shared: Arc<Mutex<Shared>>) -> thread::JoinHandle<()> {
+/// fake_pad を指定すると、その (VID, PID) の Xbox 系以外のパッドが何も押されずに
+/// つながっているものとして扱う (表示の確認用)。
+pub fn spawn(shared: Arc<Mutex<Shared>>, fake_pad: Option<(u16, u16)>) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("input".into())
         .spawn(move || {
@@ -258,7 +295,17 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) -> thread::JoinHandle<()> {
                     }
                     Scan::plan(&sh)
                 };
-                let poll = pads.poll(scan.want_joy);
+                // Xbox 系以外のパッド (DualSense など) も、割り当ての有無にかかわらず探す
+                let started = Instant::now();
+                let poll = match fake_pad {
+                    Some(ids) => PadPoll {
+                        pad: None,
+                        joy: Some(JoySnapshot::default()),
+                        joy_ids: Some(ids),
+                    },
+                    None => pads.poll(true),
+                };
+                let took = started.elapsed();
                 let inputs = Inputs {
                     keys: read_keys(&scan, &shared),
                     pad: poll.pad,
@@ -266,7 +313,14 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) -> thread::JoinHandle<()> {
                 };
                 {
                     let mut sh = shared.lock().unwrap();
-                    sh.pad_label = pads.label();
+                    sh.pad_label = match fake_pad {
+                        Some(ids) => JoyModel::from_ids(ids).name().map(str::to_string),
+                        None => pads.label(),
+                    };
+                    if poll.joy_ids.is_some() {
+                        sh.joy_ids = poll.joy_ids;
+                    }
+                    sh.poll_max = sh.poll_max.max(took);
                     worker.step(&mut sh, &scan, &inputs, Instant::now());
                 }
                 thread::sleep(INTERVAL);
@@ -415,10 +469,6 @@ mod tests {
         let mut sh = Shared::new(Mapping::default_for(Kind::Pro, false));
         let mut worker = Worker::default();
         sh.capture = Some(false);
-        assert!(
-            Scan::plan(&sh).want_joy,
-            "割り当て待ちの間は XInput 非対応パッドも探す"
-        );
         let idle = Inputs {
             pad: Some(PadSnapshot::default()),
             ..Inputs::default()
@@ -460,6 +510,66 @@ mod tests {
             },
         );
         assert_eq!((sh.capture, sh.captured), (None, Some(Captured::Cancelled)));
+    }
+
+    #[test]
+    fn table_follows_the_connected_pad() {
+        let mut sh = Shared::new(Mapping::default_for(Kind::Pro, false));
+        let mut worker = Worker::default();
+        // 何もつながっていない間は Xbox 系の割り当てを出す
+        step(&mut worker, &mut sh, &keys(&[0x4C]));
+        assert_eq!(sh.pad_class, Class::Pad);
+
+        // DualSense だけをつないだら、その割り当てに切り替わる。既定の割り当てで ○ が A になる
+        let joy = |buttons: u32| Inputs {
+            joy: Some(JoySnapshot {
+                buttons,
+                ..JoySnapshot::default()
+            }),
+            ..Inputs::default()
+        };
+        step(&mut worker, &mut sh, &joy(0));
+        assert_eq!(sh.pad_class, Class::Joy);
+        step(&mut worker, &mut sh, &joy(1 << 2));
+        assert_eq!(sh.state.buttons, button("a"));
+        assert_eq!(sh.active, vec![Source::JoyButton(3)]);
+
+        // 抜いても表はそのまま
+        step(&mut worker, &mut sh, &keys(&[]));
+        assert_eq!(sh.pad_class, Class::Joy);
+
+        // Xbox 系パッドも一緒につながっているときは、最後に操作した方
+        let both = |pad_buttons: u16, joy_buttons: u32| Inputs {
+            pad: Some(PadSnapshot {
+                buttons: pad_buttons,
+                ..PadSnapshot::default()
+            }),
+            ..joy(joy_buttons)
+        };
+        step(&mut worker, &mut sh, &both(0, 0));
+        assert_eq!(sh.pad_class, Class::Joy);
+        step(&mut worker, &mut sh, &both(0x2000, 0));
+        assert_eq!(sh.pad_class, Class::Pad);
+        // 押しっぱなしでは切り替わらない
+        step(&mut worker, &mut sh, &both(0x2000, 0));
+        step(&mut worker, &mut sh, &both(0, 0));
+        assert_eq!(sh.pad_class, Class::Pad);
+        step(&mut worker, &mut sh, &both(0, 1));
+        assert_eq!(sh.pad_class, Class::Joy);
+        // 位置が同じボタン (Xbox 系の B と DualSense の ○) は、どちらも A
+        step(&mut worker, &mut sh, &both(0x2000, 1 << 2));
+        assert_eq!(sh.state.buttons, button("a"));
+
+        // Xbox 系パッドだけになったら、その割り当てに戻る
+        step(
+            &mut worker,
+            &mut sh,
+            &Inputs {
+                pad: Some(PadSnapshot::default()),
+                ..Inputs::default()
+            },
+        );
+        assert_eq!(sh.pad_class, Class::Pad);
     }
 
     #[test]

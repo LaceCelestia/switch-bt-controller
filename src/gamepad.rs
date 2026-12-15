@@ -3,7 +3,8 @@
 //! XInput 対応パッドは XInput で、それ以外 (DirectInput のみのパッド) は winmm のジョイスティック API で読む。
 //! どちらも Windows が標準で持つ DLL を直接呼ぶだけで、追加のドライバーやライブラリは要らない。
 //! XInput パッドは winmm 側にも同じ機器として現れるので、二重に読まないよう
-//! XInput パッドがつながっている間は winmm 側を読まない。
+//! XInput パッドがつながっている間は、XInput に対応しないと分かっているメーカーのパッド
+//! (DualSense など) だけを winmm 側から読む。
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,59 @@ pub struct JoyRange {
     pub min: [u32; 6],
     pub max: [u32; 6],
     pub has_pov: bool,
+    /// 中立が端にある軸 (アナログのトリガー)。0.0..=1.0 で読む
+    pub one_sided: [bool; 6],
+}
+
+/// 名前の分かっている XInput 非対応パッド。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoyModel {
+    DualSense,
+    DualSenseEdge,
+    DualShock4,
+    Other,
+}
+
+impl JoyModel {
+    /// USB の VID / PID から機種を求める (Bluetooth でつないでも同じ値で見える)。
+    pub fn from_ids((vid, pid): (u16, u16)) -> JoyModel {
+        match (vid, pid) {
+            (0x054C, 0x0CE6) => JoyModel::DualSense,
+            (0x054C, 0x0DF2) => JoyModel::DualSenseEdge,
+            // 初期型、後期型、USB ワイヤレスアダプター
+            (0x054C, 0x05C4 | 0x09CC | 0x0BA0) => JoyModel::DualShock4,
+            _ => JoyModel::Other,
+        }
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            JoyModel::DualSense => Some("DualSense"),
+            JoyModel::DualSenseEdge => Some("DualSense Edge"),
+            JoyModel::DualShock4 => Some("DUALSHOCK 4"),
+            JoyModel::Other => None,
+        }
+    }
+
+    /// ボタンの並びが PlayStation のコントローラーか (既定の割り当てはこの並びに合わせてある)。
+    pub fn is_playstation(self) -> bool {
+        self != JoyModel::Other
+    }
+}
+
+/// XInput では決して見えないメーカーのパッドか (ソニー、任天堂)。
+/// これらは XInput パッドと同時につながっていても、同じ機器を二重に読むことにならない。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn never_xinput((vid, _): (u16, u16)) -> bool {
+    matches!(vid, 0x054C | 0x057E)
+}
+
+/// その機種で、中立が端にある軸。
+/// PlayStation のコントローラーは U 軸が R2、V 軸が L2 の引き具合で、離しているときが最小値。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn one_sided_axes(ids: (u16, u16)) -> [bool; 6] {
+    let trigger = JoyModel::from_ids(ids).is_playstation();
+    [false, false, false, false, trigger, trigger]
 }
 
 /// winmm の生値を割り当て用の値に直す。pov は 1/100 度単位 (0 が上、時計回り)、中立は 0xFFFF。
@@ -40,7 +94,11 @@ pub fn joy_snapshot(range: &JoyRange, pos: [u32; 6], buttons: u32, pov: u32) -> 
         if range.present[i] && range.max[i] > range.min[i] {
             let span = (range.max[i] - range.min[i]) as f32;
             let v = pos[i].saturating_sub(range.min[i]) as f32 / span;
-            axes[i] = (v * 2.0 - 1.0).clamp(-1.0, 1.0);
+            axes[i] = if range.one_sided[i] {
+                v.clamp(0.0, 1.0)
+            } else {
+                (v * 2.0 - 1.0).clamp(-1.0, 1.0)
+            };
         }
     }
     let pov = (range.has_pov && pov < 36000).then(|| {
@@ -64,6 +122,8 @@ pub fn joy_snapshot(range: &JoyRange, pos: [u32; 6], buttons: u32, pov: u32) -> 
 pub struct PadPoll {
     pub pad: Option<PadSnapshot>,
     pub joy: Option<JoySnapshot>,
+    /// joy を読んだパッドの (VID, PID)
+    pub joy_ids: Option<(u16, u16)>,
 }
 
 /// つながっているゲームパッドを見つけて読み続ける。
@@ -96,15 +156,12 @@ impl Gamepads {
 
     /// 今使っているゲームパッドの説明。
     pub fn label(&self) -> Option<String> {
-        if let Some(i) = self.pad_index {
-            return Some(format!("XInput パッド {}", i + 1));
+        let pad = self.pad_index.map(|i| format!("XInput パッド {}", i + 1));
+        let joy = self.joy.as_ref().map(|(id, _, ids)| joy_label(*id, *ids));
+        match (pad, joy) {
+            (Some(pad), Some(joy)) => Some(format!("{pad}、{joy}")),
+            (pad, joy) => pad.or(joy),
         }
-        self.joy.as_ref().map(|(id, _, (vid, pid))| {
-            format!(
-                "ジョイスティック {} ({vid:04X}:{pid:04X}、XInput 非対応)",
-                id + 1
-            )
-        })
     }
 
     /// 今の状態を読む。want_joy が false なら XInput 非対応パッドは探さない。
@@ -134,8 +191,11 @@ impl Gamepads {
             }
         }
 
+        // XInput パッドがつながっている間は、それ自身が winmm 側にも現れる。
+        // 同じ機器を二重に読まないよう、XInput では見えないと分かっているパッドだけを読む
+        let usable = |ids: (u16, u16)| pad.is_none() || never_xinput(ids);
         let mut joy = None;
-        if pad.is_some() || !want_joy {
+        if !want_joy || self.joy.as_ref().is_some_and(|(_, _, ids)| !usable(*ids)) {
             self.joy = None;
         } else if let Some((id, range, _)) = &self.joy {
             joy = sys::read_joy(*id, range);
@@ -147,6 +207,9 @@ impl Gamepads {
                 let Some((range, ids)) = sys::joy_caps(id) else {
                     continue;
                 };
+                if !usable(ids) {
+                    continue;
+                }
                 if let Some(j) = sys::read_joy(id, &range) {
                     self.joy = Some((id, range, ids));
                     joy = Some(j);
@@ -154,7 +217,11 @@ impl Gamepads {
                 }
             }
         }
-        PadPoll { pad, joy }
+        PadPoll {
+            pad,
+            joy,
+            joy_ids: self.joy.as_ref().map(|(_, _, ids)| *ids),
+        }
     }
 
     #[cfg(not(windows))]
@@ -165,11 +232,24 @@ impl Gamepads {
     }
 }
 
+/// winmm 側で読んでいるパッドの説明。
+fn joy_label(id: u32, ids: (u16, u16)) -> String {
+    match JoyModel::from_ids(ids).name() {
+        Some(name) => name.to_string(),
+        None => format!(
+            "ジョイスティック {} ({:04X}:{:04X}、XInput 非対応)",
+            id + 1,
+            ids.0,
+            ids.1
+        ),
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use std::ffi::c_void;
 
-    use super::{JoyRange, joy_snapshot, pad_snapshot};
+    use super::{JoyRange, joy_snapshot, one_sided_axes, pad_snapshot};
     use crate::mapping::{JoySnapshot, PadSnapshot};
 
     /// XINPUT_STATE。Guide ボタンも返す非公開版が少し長い構造体を書く場合に備えて、末尾に余白を持たせる。
@@ -328,6 +408,7 @@ mod sys {
             min: [c.xmin, c.ymin, c.zmin, c.rmin, c.umin, c.vmin],
             max: [c.xmax, c.ymax, c.zmax, c.rmax, c.umax, c.vmax],
             has_pov: c.caps & JOYCAPS_HASPOV != 0,
+            one_sided: one_sided_axes((c.mid, c.pid)),
         };
         Some((range, (c.mid, c.pid)))
     }
@@ -372,6 +453,7 @@ mod tests {
             min: [0, 0, 100, 0, 0, 0],
             max: [65535, 65535, 300, 65535, 0, 0],
             has_pov: true,
+            one_sided: [false; 6],
         };
         let j = joy_snapshot(&range, [0, 65535, 200, 65535, 7, 7], 0b101, 0xFFFF);
         // 付いていない軸や範囲の無い軸は 0 のまま
@@ -397,6 +479,48 @@ mod tests {
             ..range
         };
         assert_eq!(joy_snapshot(&no_pov, [0; 6], 0, 0).pov, None);
+    }
+
+    #[test]
+    fn playstation_pads_are_recognised() {
+        assert_eq!(JoyModel::from_ids((0x054C, 0x0CE6)), JoyModel::DualSense);
+        assert_eq!(
+            JoyModel::from_ids((0x054C, 0x0DF2)),
+            JoyModel::DualSenseEdge
+        );
+        for pid in [0x05C4, 0x09CC, 0x0BA0] {
+            assert_eq!(JoyModel::from_ids((0x054C, pid)), JoyModel::DualShock4);
+        }
+        assert_eq!(JoyModel::from_ids((0x046D, 0xC216)), JoyModel::Other);
+        assert_eq!(joy_label(0, (0x054C, 0x0CE6)), "DualSense");
+        assert_eq!(
+            joy_label(1, (0x046D, 0xC216)),
+            "ジョイスティック 2 (046D:C216、XInput 非対応)"
+        );
+        // ソニーと任天堂のパッドは、XInput パッドと同時に読んでも二重にならない
+        assert!(never_xinput((0x054C, 0x0CE6)));
+        assert!(never_xinput((0x057E, 0x2009)));
+        assert!(!never_xinput((0x045E, 0x028E)));
+        assert!(!never_xinput((0x046D, 0xC216)));
+
+        // DualSense の L2 / R2 (V / U 軸) は離しているときが最小値なので、0..1 で読む。
+        // スティックは中央が 0
+        let range = JoyRange {
+            present: [true; 6],
+            min: [0; 6],
+            max: [65535; 6],
+            has_pov: true,
+            one_sided: one_sided_axes((0x054C, 0x0CE6)),
+        };
+        let rest = joy_snapshot(&range, [32767, 32767, 32767, 32767, 0, 0], 0, 0xFFFF);
+        for v in rest.axes {
+            assert!(v.abs() < 0.001, "{:?}", rest.axes);
+        }
+        let pulled = joy_snapshot(&range, [0, 65535, 32767, 32767, 65535, 32767], 0, 0xFFFF);
+        assert_eq!(&pulled.axes[..2], [-1.0, 1.0]);
+        assert_eq!(pulled.axes[4], 1.0);
+        assert!((pulled.axes[5] - 0.5).abs() < 0.001);
+        assert_eq!(one_sided_axes((0x046D, 0xC216)), [false; 6]);
     }
 
     #[test]

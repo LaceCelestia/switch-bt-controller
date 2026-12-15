@@ -755,17 +755,25 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect()
         };
-        assert_eq!(src_of("a"), ["pad:b", "z"]);
-        assert_eq!(src_of("b"), ["k"]);
-        assert_eq!(src_of("lstick-up"), ["w", "pad:lstick-down"]);
-        assert_eq!(src_of("x"), ["i", "pad:a"]);
+        // キーボード、Xbox 系パッド、それ以外のパッドの割り当ては別々に持つので、
+        // 押した入力と同じ種類の割り当てだけが置き換わる
+        assert_eq!(src_of("a"), ["pad:b", "joy:button3", "z"]);
+        assert_eq!(src_of("b"), ["k", "joy:button2"]);
+        assert_eq!(src_of("lstick-up"), ["w", "joy:y-", "pad:lstick-down"]);
+        assert_eq!(src_of("x"), ["i", "joy:button4", "pad:a"]);
         // 取られた側の割り当ては外れる
-        assert_eq!(src_of("lstick-down"), ["s"]);
+        assert_eq!(src_of("lstick-down"), ["s", "joy:y+"]);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("(今: l pad:b) → z\n"), "{text}");
-        assert!(text.contains("(今: k pad:a) → 変更なし\n"), "{text}");
+        assert!(text.contains("(今: l pad:b joy:button3) → z\n"), "{text}");
+        assert!(
+            text.contains("(今: k pad:a joy:button2) → 変更なし\n"),
+            "{text}"
+        );
         assert!(text.contains("→ pad:lstick-down\n"), "{text}");
-        assert!(text.contains("(今: i pad:y) → pad:a\n"), "{text}");
+        assert!(
+            text.contains("(今: i pad:y joy:button4) → pad:a\n"),
+            "{text}"
+        );
 
         // 何も押さずに終わったら変更なし
         let mut src = Script::new(vec![Step::Idle, Step::Escape]);
