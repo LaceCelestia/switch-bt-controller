@@ -37,6 +37,8 @@ fn internal() -> DeviceEntry {
 struct Fixture {
     dir: PathBuf,
     received: Arc<Mutex<Vec<ConsoleMsg>>>,
+    /// 「再検索」で見つかるデバイス
+    devices: Arc<Mutex<Vec<DeviceEntry>>>,
 }
 
 impl Fixture {
@@ -47,16 +49,18 @@ impl Fixture {
         Fixture {
             dir,
             received: Arc::default(),
+            devices: Arc::default(),
         }
     }
 
     fn app(&self, devices: Vec<DeviceEntry>) -> GuiApp {
-        let received = self.received.clone();
+        *self.devices.lock().unwrap() = devices;
+        let (received, devices) = (self.received.clone(), self.devices.clone());
         GuiApp::new(
             self.dir.clone(),
             LogLines::default(),
             Box::new(move |opts| session::fake(opts, Duration::ZERO, received.clone())),
-            Box::new(move || Ok(devices.clone())),
+            Box::new(move || Ok(devices.lock().unwrap().clone())),
         )
     }
 
@@ -187,16 +191,27 @@ fn connect_press_buttons_and_disconnect() {
 }
 
 #[test]
-fn connect_explains_what_is_wrong_with_the_dongle() {
+fn dongle_problems_are_explained_before_connecting() {
     let fx = Fixture::new("dongle");
     let mut h = harness(fx.app(vec![internal()]));
-    click(&mut h, "接続");
-    h.get_by_label("未接続");
+    // PC 内蔵の Bluetooth しか無いときは、起動した時点で何をすればよいかを出す
     let why = "WinUSB に置き換えたドングルがありません。専用にするドングルを決め、Zadig でそのドングルのドライバを WinUSB に置き換えてから「再検索」を押してください。";
     h.get_by_label(why);
-    // 一覧に出ない状態から、挿し直して再検索すると消える
+    click(&mut h, "接続");
+    h.get_by_label("未接続");
+    h.get_by_label(why);
+    assert!(fx.received.lock().unwrap().is_empty());
+
+    // ドライバを置き換えて「再検索」すると案内が変わり、つなげるようになる
+    *fx.devices.lock().unwrap() = vec![internal(), dongle(true)];
     click(&mut h, "再検索");
     assert!(h.query_by_label(why).is_none());
+    h.get_by_label_contains("持ちかた/順番を変える");
+    click(&mut h, "接続");
+    wait_for(&mut h, "認識される", |h| {
+        h.query_by_label("接続中 (プレイヤー 1)").is_some()
+    });
+    h.state_mut().shutdown();
 
     let one = [dongle(true)];
     let both = [internal(), dongle(true)];

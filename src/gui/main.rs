@@ -231,7 +231,8 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([880.0, 560.0]),
+            .with_min_inner_size([880.0, 540.0]),
+        centered: true,
         ..Default::default()
     };
     let result = eframe::run_native(

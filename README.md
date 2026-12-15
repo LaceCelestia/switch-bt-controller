@@ -1,16 +1,20 @@
 # switch-bt-controller
 
 Windows の PC を、Bluetooth 接続の **Pro Controller** または **Joy-Con (L) / (R)** として Nintendo Switch に認識させ、
-コマンドラインからボタンやスティックを操作するツールです。Rust 製で、Windows でネイティブに動きます。
+キーボードや PC につないだゲームパッドで操作するツールです。Rust 製で、Windows でネイティブに動きます。
+
+- **画面付き版** (`switch-bt-controller-gui.exe`): ダブルクリックで起動。接続、キーコンフィグ、入力の確認を 1 つのウィンドウで行います
+- **コマンドライン版** (`switch-bt-controller.exe`): コマンドでボタンを押したり、スクリプトで自動操作したりできます
+
+![画面付き版](docs/gui.png)
 
 Linux 用の [joycontrol](https://github.com/mart1nro/joycontrol) / [NXBT](https://github.com/Brikwerk/nxbt)
 と同じことを Windows で行いますが、仕組みが違います。Windows の Bluetooth スタックは
 L2CAP で待ち受ける手段をアプリに公開していないため、**USB Bluetooth ドングルを 1 個まるごと専用にして**
 Windows のスタックから切り離し、HCI・L2CAP・SDP・HID をこのツール自身が話します。
 
-> **状態**: 最初のマイルストーン (ペアリングして CLI からボタンを押す) の実装です。
-> 模擬 Switch を相手にした自動テストは通っていますが、**実機 (ドングル + Switch) ではまだ動作確認できていません**。
-> うまくいかないときは `switch-bt-controller.log` を見れば原因を追えます。
+> **状態**: 模擬 Switch を相手にした自動テストは通っていますが、**実機 (ドングル + Switch) ではまだ動作確認できていません**。
+> うまくいかないときは、exe と同じ場所にできるログファイル (`switch-bt-controller-gui.log` / `switch-bt-controller.log`) を見れば原因を追えます。
 
 ## 必要なもの
 
@@ -33,13 +37,9 @@ Windows のスタックから切り離し、HCI・L2CAP・SDP・HID をこのツ
    - **PC 内蔵の Bluetooth と間違えないよう、USB ID を確認してください。**
      挿す前後で一覧を見比べると確実です
 4. 右側のドライバを **WinUSB** にして **Replace Driver** を押します。
-5. コマンドプロンプトで確認します。
-
-   ```
-   switch-bt-controller list
-   ```
-
-   専用ドングルの行が `[driver: WinUSB]` になっていれば準備完了です。
+5. 確認します。
+   - 画面付き版: 起動して「ドングル」の一覧を開き、専用ドングルの行に「(WinUSB ではありません)」が付いていなければ準備完了です。
+   - コマンドライン版: `switch-bt-controller list` で、専用ドングルの行が `[driver: WinUSB]` になっていれば準備完了です。
 
 ### 注意: ドライバを置き換えたドングルは Windows から Bluetooth として使えなくなります
 
@@ -48,7 +48,52 @@ Windows のスタックから切り離し、HCI・L2CAP・SDP・HID をこのツ
   **デバイスのアンインストール** → ドライバーも削除するチェックボックスを入れて実行 → ドングルを挿し直します。
 - 内蔵 Bluetooth を誤って置き換えた場合も同じ手順で戻せます。
 
-## 使い方
+## 使い方 (画面付き版)
+
+`switch-bt-controller-gui.exe` をダブルクリックします。コマンドの入力は要りません。
+
+### つなぐ
+
+1. 初回は、Switch の HOME メニューで **コントローラー → 持ちかた/順番を変える** を開いておきます。
+2. 「コントローラー」で種類 (Pro Controller / Joy-Con (L) / Joy-Con (R)) を選び、**接続** を押します。
+   - ドングルは、WinUSB に置き換えたものが 1 個だけなら自動で選ばれます。複数あるときは「ドングル」で選んでください。
+   - RTL8761B 系のドングルは、最初にファームウェアの読み込みで数秒かかります。
+3. 状態が **接続中 (プレイヤー 1)** になったら、L と R を同時に押し、A で画面を閉じます
+   (既定の割り当てでは Q と E、続けて L キー)。画面に出る「L+R を押す」「A を押す」のボタンでも押せます。
+   - Joy-Con のときは SL と SR の同時押しで、横持ちの 1 本として登録されます。
+4. 2 回目以降は **接続** を押すだけで、ペアリング済みの Switch へつなぎに行きます。
+   Switch 側の登録を消したときや、別の Switch につなぐときは **ペアリングし直す** を使います。
+
+**切断** を押すか、ウィンドウを閉じると切断します。
+
+### 操作する
+
+- つながっている間、キーボードとゲームパッドの入力がそのまま Switch に送られます。
+  既定の割り当ては、下の「キーボード・ゲームパッドで操作する (操作モード)」にある表のとおりです。
+- キーボードは、このウィンドウが前面のときだけ効きます。「他のウィンドウが前面でもキーボードで操作する」に
+  チェックを入れると、いつでも効くようになります。ゲームパッドはいつでも効きます。
+- 右側の「入力の確認」に、今の入力が Switch 側のどの操作になっているか (スティックの位置と押しているボタン) が出ます。
+  Switch につないでいなくても表示されるので、割り当ての確認に使えます。
+
+### キーコンフィグ
+
+- 表のマスをクリックしてから、割り当てたいキー (ゲームパッドの列なら、パッドのボタンやスティック) を押します。
+  キーボードとゲームパッドは別々に割り当てられます。
+- 右クリックで割り当てを外します。入力待ちは Esc か、同じマスをもう一度クリックすると取り消せます。
+- 「既定に戻す」で最初の割り当てに戻ります。Joy-Con では「横持ち用の既定にする」で、横持ち向けの割り当てになります。
+- 「スティックの遊び」は、ゲームパッドのスティックを少し倒しただけでは反応しない範囲です。
+- 変更はすぐに `mapping.txt` (Joy-Con は `mapping-joycon-l.txt` / `mapping-joycon-r.txt`) へ保存されます。
+  コマンドライン版と同じファイルなので、どちらで変えても両方に効きます。
+- Esc と Windows キーは割り当てられません。1 つのキーで複数のボタンを同時押しにしたいときは、
+  ファイルを直接編集してください (下の「割り当てを変える」)。
+
+画面付き版の設定は `gui-settings.txt`、ログは `switch-bt-controller-gui.log` として exe と同じ場所に保存されます。
+ペアリング情報 (`pairing.txt`) はコマンドライン版と共通です。
+
+## 使い方 (コマンドライン版)
+
+コマンドプロンプトや PowerShell で、exe のあるフォルダに移動して実行します
+(PowerShell では `.\switch-bt-controller.exe` のように先頭に `.\` を付けます)。
 
 ### 初回: ペアリング
 
@@ -83,7 +128,8 @@ switch-bt-controller
 `pairing.txt` があれば、こちらから Switch へ接続しに行きます。
 切断された場合も自動で再接続を試み続けます。Switch 側で登録を消した場合は、自動でペアリング待ちに切り替わります。
 
-ドングルが複数ある場合は `--device 0BDA:8771` のように USB ID で指定してください。
+WinUSB に置き換えたドングルが 1 個だけなら、自動でそれを使います (PC 内蔵の Bluetooth などは無視します)。
+置き換えたドングルが複数あるときは `--device 0BDA:8771` のように USB ID で指定してください。
 
 ### Joy-Con として使う
 
@@ -224,15 +270,17 @@ type examples\sample.txt | switch-bt-controller
 
 | 症状 | 確認すること |
 | --- | --- |
-| `Bluetooth USB ドングルが見つかりません` | ドングルが挿さっているか。`list` に出るか |
-| `…を開けません` / `interface 0 を確保できません` | Zadig で WinUSB に置き換えたか。`list` で `[driver: WinUSB]` か |
+| `Bluetooth USB ドングルが見つかりません` | ドングルが挿さっているか。画面付き版の「再検索」や `list` で出るか |
+| `WinUSB に置き換えたドングルがありません` / `…を開けません` / `interface 0 を確保できません` | Zadig で WinUSB に置き換えたか。`list` で `[driver: WinUSB]` か。コマンドライン版と画面付き版を同時に起動していないか |
+| 画面付き版が起動しない、画面が真っ白 | グラフィックドライバを更新する。直らなければコマンドライン版を使う (`switch-bt-controller-gui.log` に原因が残ります) |
+| 画面付き版でキーボードが効かない | このウィンドウが前面にあるか (または「他のウィンドウが前面でも…」にチェック)。「入力の確認」に反応が出るか |
 | `ファームウェア … が必要です` | exe と同じ場所に `firmware\rtl8761bu_fw.bin` があるか |
 | Switch が見つけてくれない | 「持ちかた/順番を変える」画面を開いたままか。Switch とドングルの距離。USB3 ポートの近くは電波干渉しやすいので延長ケーブルや USB2 ポートを試す |
 | 接続されるがすぐ切れる | ログを確認 (下記) |
-| 再接続できない | `switch-bt-controller pair` でペアリングし直す |
+| 再接続できない | 「ペアリングし直す」(コマンドライン版は `switch-bt-controller pair`) でペアリングし直す |
 
-毎回の実行内容は exe と同じ場所の **`switch-bt-controller.log`** に、HCI パケット単位で記録されます
-(リンクキーは伏せてあります)。不具合の調査にはこのファイルが一番役に立ちます。
+毎回の実行内容は exe と同じ場所の **`switch-bt-controller-gui.log`** (コマンドライン版は **`switch-bt-controller.log`**) に、
+HCI パケット単位で記録されます (リンクキーは伏せてあります)。不具合の調査にはこのファイルが一番役に立ちます。
 
 ## 制限事項
 
@@ -240,7 +288,9 @@ type examples\sample.txt | switch-bt-controller
 - 1 プロセスでエミュレートするのは 1 台です (Pro Controller か Joy-Con 1 本)。
 - ジャイロ (6 軸センサー) は静止状態の固定値を返します。モーション操作はできません。
 - 振動、NFC (amiibo)、IR カメラには対応していません。
-- 操作モードのキーボード入力は Windows のコンソールでのみ動きます。マウスの割り当てや、パッドを複数台まとめて使うことはできません。
+- キーボード入力は Windows でのみ動きます (コマンドライン版の操作モードはコンソール、画面付き版はキーの状態を直接読みます)。
+  マウスの割り当てや、パッドを複数台まとめて使うことはできません。
+- 画面付き版の描画には Direct3D 12 か Vulkan を使います。
 - Switch 2 では確認していません。
 
 ## 仕組み
@@ -251,6 +301,7 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 
 | ファイル | 内容 |
 | --- | --- |
+| `src/engine.rs` | 接続を保つ本体 (ペアリング・再接続・入力レポートの送信)。コマンドライン版と画面付き版が共有 |
 | `src/usb.rs` | [nusb](https://crates.io/crates/nusb) による HCI over USB トランスポート (コマンド=control、イベント=interrupt、ACL=bulk) |
 | `src/setup.rs` | ドングルの初期化。デバイス名 (`Pro Controller` / `Joy-Con (L)` / `Joy-Con (R)`) とデバイスクラス `0x002508` (ゲームパッド) を設定 |
 | `src/realtek.rs` | RTL8761B のファームウェアパッチ読み込み (Linux の btrtl と同じ手順) |
@@ -262,6 +313,7 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 | `src/gamepad.rs` | PC につないだゲームパッドの読み取り (XInput、非対応パッドは winmm のジョイスティック API) |
 | `src/play.rs` | 操作モード、入力名の確認、押して選ぶ割り当て (キーはコンソールのキーイベントで取得) |
 | `src/storage.rs` | ペアリング情報の保存 |
+| `src/gui/` | 画面付き版 ([egui](https://github.com/emilk/egui) / eframe)。`app.rs` が画面、`worker.rs` が入力の読み取り、`session.rs` が接続スレッド |
 | `src/tests.rs` | 模擬コントローラー + 模擬 Switch を相手にした結合テスト |
 
 接続の流れ:
@@ -277,6 +329,9 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 cargo build --release
 cargo test
 ```
+
+`switch-bt-controller` (コマンドライン版) と `switch-bt-controller-gui` (画面付き版) の 2 つができます。Rust 1.95 以降が必要です。
+コマンドライン版だけでよければ `cargo build --release --no-default-features` で、画面まわりの依存を省けます。
 
 Linux からのクロスビルド:
 

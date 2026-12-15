@@ -162,6 +162,7 @@ pub struct GuiApp {
     capture: Option<(Target, bool)>,
     pub self_test: Option<SelfTest>,
     renderer_logged: bool,
+    size_checked: bool,
 }
 
 fn has_stick(kind: Kind, right: bool) -> bool {
@@ -280,6 +281,7 @@ impl GuiApp {
             capture: None,
             self_test: None,
             renderer_logged: false,
+            size_checked: false,
         };
         app.load_mapping();
         app.refresh_devices();
@@ -381,15 +383,12 @@ impl GuiApp {
         if self.session.is_some() {
             return;
         }
-        self.refresh_devices();
-        let device = match choose_device(&self.devices, self.settings.device) {
-            Ok(id) => id,
-            Err(e) => {
-                self.error = Some(e);
-                return;
-            }
-        };
         self.error = None;
+        self.refresh_devices();
+        // ドングルに問題があるときは始めない (何が問題かは案内の欄に出ている)
+        let Ok(device) = choose_device(&self.devices, self.settings.device) else {
+            return;
+        };
         let kind = self.kind();
         let session = (self.starter)(Options {
             kind,
@@ -541,6 +540,10 @@ impl GuiApp {
     fn guide(&self, view: &View) -> String {
         const CHANGE_GRIP: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。";
         let Some(status) = self.status() else {
+            // ドングルの準備ができていなければ、まずそれを知らせる
+            if let Err(problem) = choose_device(&self.devices, self.settings.device) {
+                return problem;
+            }
             return if self.paired {
                 "「接続」で、前回ペアリングした Switch へつなぎます。Switch の電源を入れておいてください。"
                     .to_string()
@@ -671,7 +674,11 @@ impl GuiApp {
 
         let guide = self.guide(view);
         if !guide.is_empty() {
-            ui.label(guide);
+            if idle && choose_device(&self.devices, self.settings.device).is_err() {
+                ui.colored_label(AMBER, guide);
+            } else {
+                ui.label(guide);
+            }
         }
         let registering = self
             .status()
@@ -941,6 +948,7 @@ impl GuiApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let lines = self.logs.lock().unwrap();
                 for line in lines.iter() {
                     let text = RichText::new(line).small();
@@ -953,6 +961,25 @@ impl GuiApp {
                     }
                 }
             });
+    }
+
+    /// 画面が小さい (または拡大率が高い) PC では、ウィンドウが画面からはみ出さない大きさに縮める。
+    fn fit_to_monitor(&mut self, ctx: &egui::Context) {
+        if self.size_checked {
+            return;
+        }
+        let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
+        let (Some(monitor), Some(inner)) = (monitor, inner) else {
+            return;
+        };
+        self.size_checked = true;
+        // タイトルバーとタスクバーの分を引く
+        let max = egui::vec2(monitor.x - 24.0, monitor.y - 100.0);
+        if inner.width() > max.x || inner.height() > max.y {
+            let size = egui::vec2(inner.width().min(max.x), inner.height().min(max.y));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(12.0, 12.0)));
+        }
     }
 
     /// 起動確認を 1 段ずつ進める。
@@ -996,7 +1023,11 @@ impl GuiApp {
                     test.stage = 2;
                     self.disconnect();
                 } else if self.session.is_none() {
-                    let why = self.error.clone().unwrap_or_default();
+                    let why = self
+                        .error
+                        .clone()
+                        .or_else(|| choose_device(&self.devices, self.settings.device).err())
+                        .unwrap_or_default();
                     fail(test, &format!("接続を始められません: {why}"));
                 }
             }
@@ -1065,6 +1096,7 @@ impl eframe::App for GuiApp {
                 );
             }
         }
+        self.fit_to_monitor(ui.ctx());
         GuiApp::ui(self, ui);
     }
 
