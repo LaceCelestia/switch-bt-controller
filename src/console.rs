@@ -138,6 +138,8 @@ pub fn parse_line(line: &str, kind: Kind) -> Result<Vec<Action>, String> {
 }
 
 fn parse_depth(line: &str, depth: usize, kind: Kind) -> Result<Vec<Action>, String> {
+    // Windows PowerShell のパイプや、メモ帳の「BOM 付き UTF-8」は先頭に U+FEFF を付ける
+    let line = line.trim_start_matches('\u{feff}');
     let mut rest = line.split('#').next().unwrap_or("");
     let mut out = Vec::new();
     loop {
@@ -278,8 +280,11 @@ fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>,
             if depth >= MAX_DEPTH {
                 return Err("repeat / run の入れ子が深すぎます".into());
             }
-            let text = std::fs::read_to_string(Path::new(path))
-                .map_err(|e| format!("{path} を読めません: {e}"))?;
+            let text = std::fs::read(Path::new(path))
+                .map_err(|e| format!("{path} を読めません: {e}"))
+                .and_then(|bytes| {
+                    crate::mapping::decode_text(&bytes).map_err(|e| format!("{path}: {e}"))
+                })?;
             let mut out = Vec::new();
             for (i, l) in text.lines().enumerate() {
                 out.extend(
@@ -494,6 +499,33 @@ mod tests {
         assert!(parse_line("foo", Kind::Pro).is_err());
         assert!(parse_line("repeat x a", Kind::Pro).is_err());
         assert_eq!(parse_line("quit", Kind::Pro).unwrap(), vec![Action::Quit]);
+    }
+
+    /// Windows PowerShell 5.1 から `"wait 3000" | switch-bt-controller` と流し込むと、
+    /// 最初の行の先頭に BOM が付く。メモ帳で保存したスクリプトにも付くことがある。
+    #[test]
+    fn leading_bom_is_ignored() {
+        assert_eq!(
+            parse_line("\u{feff}wait 3000\r\n", Kind::Pro).unwrap(),
+            vec![Action::Wait(3000)]
+        );
+        let dir = std::env::temp_dir().join(format!("sbc-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let utf8 = dir.join("utf8.txt");
+        std::fs::write(&utf8, "\u{feff}wait 7\nhold a # 押す\n").unwrap();
+        let utf16 = dir.join("utf16.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "wait 9\r\n".encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        std::fs::write(&utf16, bytes).unwrap();
+        let run = |p: &std::path::Path| parse_line(&format!("run {}", p.display()), Kind::Pro);
+        assert_eq!(
+            run(&utf8).unwrap(),
+            vec![Action::Wait(7), Action::Press(btn("a"))]
+        );
+        assert_eq!(run(&utf16).unwrap(), vec![Action::Wait(9)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
