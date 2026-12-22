@@ -531,6 +531,8 @@ fn japanese_text_can_be_shown() {
             "＋",
             "－",
             "…",
+            // 案内の「L (Q)」が行をまたいで離れないように使う、改行しない空白
+            "\u{a0}",
         ] {
             let ok = h.ctx.fonts_mut(|f| f.has_glyphs(&font, text));
             assert!(ok, "{text} を表示できません ({font:?})");

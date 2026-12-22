@@ -270,8 +270,9 @@ fn key_hint(mapping: &Mapping, name: &str) -> String {
         .into_iter()
         .find(|s| s.is_keyboard())
     {
+        // 操作の名前とキーの名前が行をまたいで離れないよう、間は改行しない空白にする
         Some(s) => format!(
-            "{} ({})",
+            "{}\u{a0}({})",
             target_label(target),
             source_label(s, JoyModel::Other)
         ),
