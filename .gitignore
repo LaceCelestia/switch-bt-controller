@@ -3,3 +3,4 @@ pairing.txt
 *.log
 /firmware/*.bin
 /dist
+/node_modules

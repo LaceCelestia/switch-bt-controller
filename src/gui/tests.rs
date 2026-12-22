@@ -690,7 +690,11 @@ fn wrapped_text_does_not_end_with_a_stray_character() {
 
     // (最後の行の幅 / 折り返しの幅, 行の数) を、普通の折り返しと整えた折り返しの順に入れる
     let seen = RefCell::new(Vec::new());
-    let mut harness = Harness::new_ui(|ui| {
+    // アプリと同じフォントを入れる (Windows 向けのビルドには、egui の内蔵フォントが入っていない)
+    let builder = Harness::builder()
+        .allow_missing_glyphs()
+        .with_context_setup(crate::setup_style);
+    let mut harness = builder.build_ui(|ui| {
         let font = theme::regular(13.5);
         let color = egui::Color32::WHITE;
         let measure = |text: &str| {

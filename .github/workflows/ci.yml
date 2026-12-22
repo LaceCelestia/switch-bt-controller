@@ -46,6 +46,15 @@ jobs:
         shell: pwsh
         run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe -Gui target/release/switch-bt-controller-gui.exe
 
+      # AI アプリが使う公式の MCP クライアント (TypeScript SDK の 1 系と 2 系) からつないで、
+      # 従来の方式と 2026-07-28 の方式の両方で、全部の操作を確かめる
+      - name: MCP interop (official clients)
+        shell: pwsh
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund @modelcontextprotocol/client@2.6.0 @modelcontextprotocol/sdk@1.32.3
+          if ($LASTEXITCODE -ne 0) { throw "npm install が失敗しました" }
+          node scripts/mcp-interop.mjs target/release/switch-bt-controller.exe
+
       # 画面付き版を、配色やコントローラーの種類を変えながら一通り描けることを確かめる。
       # コミットメッセージに [screenshots] があるときは、PNG を Base64 でログにも書き出す
       # (実際の Windows での見た目を、ログから取り出して確かめるため)

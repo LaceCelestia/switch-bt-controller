@@ -29,6 +29,9 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
+/// 機能の一覧や道具の一覧を、相手が覚えておいてよい長さ (ミリ秒)。動いている間は内容が変わらない
+const CACHE_TTL_MS: u64 = 300_000;
+
 const INSTRUCTIONS: &str = "\
 この PC を Nintendo Switch のコントローラー (Pro Controller か Joy-Con) として動かし、ボタンやスティックを操作します。
 流れ: まず status で状態を確かめる。state が idle なら connect でつなぐ。state が ready になったら \
@@ -242,6 +245,22 @@ fn server_info() -> Value {
     })
 }
 
+/// 新しい方式 (2026-07-28) の結果に、決まりで必要な項目を足す。
+///
+/// どの結果にも resultType (これで完結した結果であること) が要る。機能の一覧と道具の一覧には、
+/// 相手が覚えておいてよい長さ (ttlMs) と範囲 (cacheScope) も要り、無いと公式のクライアントは
+/// 結果を受け付けない。
+fn modern_result(mut result: Value, cacheable: bool) -> Value {
+    result["resultType"] = json!("complete");
+    result["_meta"][META_SERVER_INFO] = server_info();
+    if cacheable {
+        result["ttlMs"] = json!(CACHE_TTL_MS);
+        // 利用者ごとに変わる内容ではない
+        result["cacheScope"] = json!("public");
+    }
+    result
+}
+
 /// 状態のうち、AI に見せる部分。
 fn status_text(status: &Value) -> String {
     let mut shown = Map::new();
@@ -415,8 +434,9 @@ impl Server {
         };
 
         // 要求ごとの _meta に版が書いてあれば新しい方式、無ければ initialize で始める従来の方式
+        // (server/discover は新しい方式にしか無い)
         let version = params.get("_meta").and_then(|m| m.get(META_VERSION));
-        let modern = version.is_some();
+        let modern = version.is_some() || method == "server/discover";
         if let Some(version) = version
             && version.as_str() != Some(MODERN_VERSION)
         {
@@ -424,16 +444,20 @@ impl Server {
                 id,
                 UNSUPPORTED_VERSION,
                 "Unsupported protocol version",
-                Some(json!({ "supported": [MODERN_VERSION], "requested": version })),
+                // requested は文字列で返す決まりなので、文字列でない値が来たときは JSON の表記にする
+                Some(json!({
+                    "supported": [MODERN_VERSION],
+                    "requested": version.as_str().map_or_else(|| version.to_string(), str::to_string),
+                })),
             );
             return;
         }
-        // 新しい方式の結果には、これで完結した結果であることを示す resultType を付ける
-        let finish = move |mut result: Value| {
+        let finish = move |result: Value, cacheable: bool| {
             if modern {
-                result["resultType"] = json!("complete");
+                modern_result(result, cacheable)
+            } else {
+                result
             }
-            result
         };
         match method {
             "initialize" => {
@@ -454,15 +478,18 @@ impl Server {
             }
             "server/discover" => self.reply(
                 id,
-                finish(json!({
-                    "supportedVersions": [MODERN_VERSION],
-                    "capabilities": { "tools": {} },
-                    "_meta": { META_SERVER_INFO: server_info() },
-                    "instructions": INSTRUCTIONS,
-                })),
+                finish(
+                    json!({
+                        // 従来の版は initialize で決めるので、ここには新しい方式の版だけを並べる
+                        "supportedVersions": [MODERN_VERSION],
+                        "capabilities": { "tools": {} },
+                        "instructions": INSTRUCTIONS,
+                    }),
+                    true,
+                ),
             ),
-            "ping" => self.reply(id, finish(json!({}))),
-            "tools/list" => self.reply(id, finish(json!({ "tools": tools() }))),
+            "ping" => self.reply(id, finish(json!({}), false)),
+            "tools/list" => self.reply(id, finish(json!({ "tools": tools() }), true)),
             "tools/call" => self.call_tool(id, params, modern),
             other => self.error(
                 id,
@@ -531,7 +558,7 @@ impl Server {
                     "isError": is_error,
                 });
                 if modern {
-                    result["resultType"] = json!("complete");
+                    result = modern_result(result, false);
                 }
                 send(
                     &output,
@@ -742,12 +769,26 @@ mod tests {
         assert!(result["capabilities"]["tools"].is_object());
         assert_eq!(result["_meta"][META_SERVER_INFO]["name"], api::APP);
         assert!(result["instructions"].as_str().is_some());
+        // 覚えておいてよい長さと範囲が無いと、公式のクライアントは結果を受け付けない
+        assert_eq!(result["ttlMs"], CACHE_TTL_MS);
+        assert_eq!(result["cacheScope"], "public");
+        // 版を書き忘れた server/discover にも、新しい方式の形で答える
+        let r = c.request("server/discover", json!({}));
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["cacheScope"], "public");
 
         let r = c.modern("tools/list", json!({}));
         assert_eq!(r["result"]["resultType"], "complete");
         assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
+        assert!(r["result"]["ttlMs"].is_u64(), "{}", r["result"]["ttlMs"]);
+        assert_eq!(r["result"]["cacheScope"], "public");
+        let r = c.modern("ping", json!({}));
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert!(r["result"].get("ttlMs").is_none());
         let r = c.modern("tools/call", json!({ "name": "status", "arguments": {} }));
         assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["_meta"][META_SERVER_INFO]["name"], api::APP);
+        assert!(r["result"].get("ttlMs").is_none());
         assert_eq!(r["result"]["isError"], false);
         assert!(
             r["result"]["content"][0]["text"]
@@ -770,6 +811,8 @@ mod tests {
         assert_eq!(r["error"]["code"], UNSUPPORTED_VERSION);
         assert_eq!(r["error"]["data"]["supported"], json!([MODERN_VERSION]));
         assert_eq!(r["error"]["data"]["requested"], "1900-01-01");
+        let r = c.request("tools/list", json!({ "_meta": { META_VERSION: 5 } }));
+        assert_eq!(r["error"]["data"]["requested"], "5");
     }
 
     #[test]

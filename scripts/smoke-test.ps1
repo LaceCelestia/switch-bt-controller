@@ -172,6 +172,11 @@ try {
     # 新しい方式 (要求ごとに版を書く) でも答える
     $result = Invoke-Mcp $mcp 5 "server/discover" '{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}'
     Assert-Equal ($result.supportedVersions -join " ") "2026-07-28" "MCP の対応している版"
+    # 新しい方式では、一覧の結果に「覚えておいてよい長さと範囲」が無いと、公式のクライアントが受け付けない
+    $result = Invoke-Mcp $mcp 6 "tools/list" '{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}'
+    Assert-Equal $result.resultType "complete" "MCP の新しい方式の resultType"
+    Assert-Equal $result.cacheScope "public" "MCP の新しい方式の cacheScope"
+    if ($null -eq $result.ttlMs) { throw "MCP の新しい方式の結果に ttlMs がありません" }
     # 入力を閉じると、切断して終了する
     $mcp.StandardInput.Close()
     if (-not $mcp.WaitForExit(15000)) { throw "MCP サーバーが終了しません" }
