@@ -46,29 +46,23 @@ jobs:
         shell: pwsh
         run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe -Gui target/release/switch-bt-controller-gui.exe
 
-      # 実際の Windows での見た目を確かめられるよう、画面を PNG にして Base64 でログへ書き出す
+      # 画面付き版を、配色やコントローラーの種類を変えながら一通り描けることを確かめる。
+      # コミットメッセージに [screenshots] があるときは、PNG を Base64 でログにも書き出す
+      # (実際の Windows での見た目を、ログから取り出して確かめるため)
       - name: GUI screenshots
         shell: pwsh
+        env:
+          PRINT_SCREENSHOTS: ${{ contains(github.event.head_commit.message, '[screenshots]') }}
         run: |
-          ./scripts/screenshots.ps1 -Gui target/release/switch-bt-controller-gui.exe -Out target/screenshots -Print
-
-      # (一時的) 前の版 v0.4.1 を同じ環境で動かし、待機中の負荷と起動の速さを比べられるようにする
-      - name: Idle load of v0.4.1 (for comparison)
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $ProgressPreference = "SilentlyContinue"
-          Invoke-WebRequest "https://github.com/LaceCelestia/switch-bt-controller/releases/download/v0.4.1/switch-bt-controller-v0.4.1-win64.zip" -OutFile old.zip
-          Expand-Archive old.zip -DestinationPath old
-          Get-ChildItem -Recurse old -Filter *.exe | ForEach-Object { "{0}: {1:N0} bytes" -f $_.Name, $_.Length }
-          $gui = (Get-ChildItem -Recurse old -Filter switch-bt-controller-gui.exe | Select-Object -First 1).FullName
-          $data = Join-Path $env:RUNNER_TEMP "old-data"
-          New-Item -ItemType Directory -Force $data | Out-Null
-          $p = Start-Process -FilePath $gui -ArgumentList @("--fake-engine", "--data-dir", "`"$data`"") -PassThru
-          Start-Sleep -Seconds 6
-          $p.Refresh(); $before = $p.TotalProcessorTime
-          Start-Sleep -Seconds 10
-          $p.Refresh(); $used = ($p.TotalProcessorTime - $before).TotalMilliseconds
-          Write-Host ("v0.4.1 idle CPU: {0} % of one core, working set: {1} MB" -f [math]::Round($used / 100, 1), [math]::Round($p.WorkingSet64 / 1MB, 1))
-          Stop-Process -Id $p.Id -Force
-          Get-Content -Encoding UTF8 (Join-Path $data "switch-bt-controller-gui.log") | Select-Object -First 12
+          # 画面を 4K にできたら、縦横 2 倍の細かい画像を撮る
+          $zoom = 1
+          try {
+            Set-DisplayResolution -Width 3840 -Height 2160 -Force -ErrorAction Stop
+          } catch {
+            Write-Host "画面を 4K にできません: $_"
+          }
+          $video = Get-CimInstance Win32_VideoController | Select-Object -First 1
+          Write-Host ("screen: {0}x{1}" -f $video.CurrentHorizontalResolution, $video.CurrentVerticalResolution)
+          if ($video.CurrentHorizontalResolution -ge 3840 -and $video.CurrentVerticalResolution -ge 2160) { $zoom = 2 }
+          $print = $env:PRINT_SCREENSHOTS -eq "true"
+          ./scripts/screenshots.ps1 -Gui target/release/switch-bt-controller-gui.exe -Out target/screenshots -Zoom $zoom -Print:$print

@@ -35,9 +35,12 @@ pub struct Palette {
     pub text: Color32,
     pub weak: Color32,
     pub faint: Color32,
-    /// 強調色と、その上に載せる文字の色
+    /// 強調色 (文字や線に使う)
     pub accent: Color32,
-    pub accent_hover: Color32,
+    /// 強調色で塗る地 (ボタンなど。普段、マウスを乗せたとき) と、その上に載せる文字の色。
+    /// 白い文字が読みやすいよう、暗い配色では文字用の強調色より濃くしてある
+    pub accent_fill: Color32,
+    pub accent_fill_hover: Color32,
     pub on_accent: Color32,
     /// 強調色を薄くした地 (押している入力のマスなど)
     pub accent_soft: Color32,
@@ -60,10 +63,11 @@ pub const DARK: Palette = Palette {
     field_hover: rgb(0x323A4C),
     field_active: rgb(0x3D4760),
     text: rgb(0xE8EBF1),
-    weak: rgb(0x9CA5B8),
-    faint: rgb(0x687286),
-    accent: rgb(0x5B8CFF),
-    accent_hover: rgb(0x79A1FF),
+    weak: rgb(0xA7B0C2),
+    faint: rgb(0x8590A4),
+    accent: rgb(0x6C98FF),
+    accent_fill: rgb(0x3F6FE6),
+    accent_fill_hover: rgb(0x5580EE),
     on_accent: rgb(0xFFFFFF),
     accent_soft: rgb(0x263A6B),
     good: rgb(0x3FB950),
@@ -80,15 +84,16 @@ pub const LIGHT: Palette = Palette {
     field_hover: rgb(0xE0E5EF),
     field_active: rgb(0xD0D8E7),
     text: rgb(0x1B2130),
-    weak: rgb(0x596477),
-    faint: rgb(0x8C96A9),
-    accent: rgb(0x2F6BED),
-    accent_hover: rgb(0x4B80F2),
+    weak: rgb(0x4B5567),
+    faint: rgb(0x667083),
+    accent: rgb(0x2A63E0),
+    accent_fill: rgb(0x2A63E0),
+    accent_fill_hover: rgb(0x3D74EA),
     on_accent: rgb(0xFFFFFF),
     accent_soft: rgb(0xD8E4FF),
     good: rgb(0x1E9A45),
-    warn: rgb(0xA86400),
-    bad: rgb(0xD23B36),
+    warn: rgb(0x935600),
+    bad: rgb(0xC22B27),
 };
 
 /// 今のテーマ (ダークかライトか) の色。
@@ -138,7 +143,7 @@ pub fn apply(ctx: &egui::Context) {
             v.warn_fg_color = p.warn;
             v.error_fg_color = p.bad;
             v.weak_text_color = Some(p.weak);
-            v.selection.bg_fill = p.accent;
+            v.selection.bg_fill = p.accent_fill;
             v.selection.stroke = Stroke::new(1.0, p.on_accent);
             v.slider_trailing_fill = true;
             let w = &mut v.widgets;
@@ -187,11 +192,11 @@ pub fn primary_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     if ui.is_rect_visible(rect) {
         let fill = if response.is_pointer_button_down_on() {
-            p.accent.gamma_multiply(0.85)
+            p.accent_fill.gamma_multiply(0.85)
         } else if response.hovered() {
-            p.accent_hover
+            p.accent_fill_hover
         } else {
-            p.accent
+            p.accent_fill
         };
         ui.painter().rect_filled(rect, 9.0, fill);
         ui.painter().text(
@@ -275,7 +280,9 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
         response.mark_changed();
     }
     let state = *on;
-    response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, state, text));
+    // 文中の改行は見た目のための区切りなので、読み上げ用の名前には入れない
+    response
+        .widget_info(|| WidgetInfo::selected(Role::Switch, enabled, state, text.replace('\n', "")));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.galley(
@@ -293,7 +300,7 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
         } else {
             p.field_hover
         };
-        painter.rect_filled(track, SWITCH.y / 2.0, off.lerp_to_gamma(p.accent, t));
+        painter.rect_filled(track, SWITCH.y / 2.0, off.lerp_to_gamma(p.accent_fill, t));
         let knob = pos2(
             egui::lerp((track.left() + 10.0)..=(track.right() - 10.0), t),
             track.center().y,
@@ -365,12 +372,12 @@ pub fn chevron(painter: &Painter, center: egui::Pos2, open: bool, color: Color32
 pub fn logo(painter: &Painter, rect: Rect, p: &Palette) {
     let s = rect.width() / 64.0;
     let at = |x: f32, y: f32| rect.min + vec2(x, y) * s;
-    painter.rect_filled(rect, 14.0 * s, p.accent);
+    painter.rect_filled(rect, 14.0 * s, p.accent_fill);
     let body = Rect::from_center_size(at(32.0, 33.0), vec2(42.0, 23.0) * s);
     painter.rect_filled(body, 11.5 * s, Color32::WHITE);
-    painter.circle_filled(at(21.0, 33.0), 4.5 * s, p.accent);
-    painter.circle_filled(at(41.0, 30.0), 2.8 * s, p.accent);
-    painter.circle_filled(at(46.5, 35.5), 2.8 * s, p.accent);
+    painter.circle_filled(at(21.0, 33.0), 4.5 * s, p.accent_fill);
+    painter.circle_filled(at(41.0, 30.0), 2.8 * s, p.accent_fill);
+    painter.circle_filled(at(46.5, 35.5), 2.8 * s, p.accent_fill);
 }
 
 /// ウィンドウとタスクバーに出すアイコン (`logo` と同じ絵柄を点で描く)。

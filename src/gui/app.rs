@@ -857,7 +857,7 @@ impl GuiApp {
             ui.set_width(ui.available_width());
             theme::caption(ui, "AI 連携");
             let mut on = self.settings.api;
-            if theme::switch_row(ui, &mut on, "AI・外部ツールからの操作を受け付ける").changed() {
+            if theme::switch_row(ui, &mut on, "AI・外部ツールからの\n操作を受け付ける").changed() {
                 self.set_api(on);
             }
             let small = |text: String, color: Color32| RichText::new(text).small().color(color);
@@ -915,8 +915,7 @@ impl GuiApp {
                 ui.label(small(e.clone(), p.bad));
             } else {
                 ui.label(small(
-                    "オンにすると、この PC で動く AI (Claude など) やスクリプトから操作できます。"
-                        .to_string(),
+                    "オンにすると、この PC で動く AI や\nスクリプトから操作できます。".to_string(),
                     p.faint,
                 ));
             }
@@ -932,7 +931,7 @@ impl GuiApp {
             if theme::switch_row(
                 ui,
                 &mut background,
-                "他のウィンドウが前面でもキーボードで操作する",
+                "他のウィンドウが前面でも\nキーボードで操作する",
             )
             .on_hover_text(
                 "オフのときは、このウィンドウが前面のときだけキーボードが効きます。ゲームパッドはいつでも効きます。",
@@ -1222,7 +1221,7 @@ impl GuiApp {
         };
         let mut button = egui::Button::new(rich).truncate().corner_radius(6.0);
         if capturing {
-            button = button.fill(p.accent);
+            button = button.fill(p.accent_fill);
         } else if pressed {
             button = button
                 .fill(p.accent_soft)

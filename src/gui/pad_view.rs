@@ -320,7 +320,7 @@ impl PadView<'_> {
             }
         } else if target_active(self.state, target) {
             Look {
-                fill: p.accent,
+                fill: p.accent_fill,
                 stroke: Stroke::NONE,
                 ink: p.on_accent,
                 plain: false,

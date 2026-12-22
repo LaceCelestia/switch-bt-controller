@@ -41,7 +41,8 @@ switch-bt-controller-gui: 画面付き版。オプション無しで起動して
   --data-dir PATH    設定・割り当て・ログを置く場所 (既定は exe と同じ場所)
   --demo             偽の接続につなぎ、いくつか入力を入れた状態にする (見本の画面用)
   --screenshot PATH  画面が落ち着いたら PNG に保存して閉じる
-  --size WxH         ウィンドウの大きさ (例: 900x560)";
+  --size WxH         ウィンドウの大きさ (例: 900x560)
+  --zoom N           表示を N 倍に拡大する (例: 2。細かい画像を撮るとき用。ウィンドウも N 倍になる)";
 
 struct Args {
     fake_engine: bool,
@@ -52,6 +53,7 @@ struct Args {
     demo: bool,
     screenshot: Option<PathBuf>,
     size: [f32; 2],
+    zoom: f32,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -63,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         screenshot: None,
         size: [1240.0, 760.0],
+        zoom: 1.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -97,6 +100,12 @@ fn parse_args() -> Result<Args, String> {
                     Some([w.parse().ok()?, h.parse().ok()?])
                 });
                 args.size = size.ok_or("--size には 900x560 のように指定してください")?;
+            }
+            "--zoom" => {
+                let zoom = it.next().and_then(|s| s.parse::<f32>().ok());
+                args.zoom = zoom
+                    .filter(|z| (0.5..=4.0).contains(z))
+                    .ok_or("--zoom には 0.5 から 4 の数値を指定してください")?;
             }
             other => return Err(format!("不明なオプション: {other}\n\n{USAGE}")),
         }
@@ -204,13 +213,14 @@ fn main() {
         });
     }
     let (demo, screenshot) = (args.demo, args.screenshot.clone());
+    let zoom = args.zoom;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(theme::app_icon())
-            .with_inner_size(args.size)
-            .with_min_inner_size([900.0, 560.0]),
+            .with_inner_size([args.size[0] * zoom, args.size[1] * zoom])
+            .with_min_inner_size([900.0 * zoom, 560.0 * zoom]),
         centered: true,
         ..Default::default()
     };
@@ -218,6 +228,9 @@ fn main() {
         TITLE,
         options,
         Box::new(move |cc| {
+            if zoom != 1.0 {
+                cc.egui_ctx.set_zoom_factor(zoom);
+            }
             setup_style(&cc.egui_ctx);
             let mut app = GuiApp::new(base, logs, starter, lister);
             app.self_test = self_test;
