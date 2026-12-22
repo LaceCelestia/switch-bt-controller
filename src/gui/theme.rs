@@ -1,8 +1,10 @@
 //! 配色と、部品の見た目。
 
+use std::sync::Arc;
+
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Painter, Rect, Response, Role,
-    Sense, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Margin, Painter, Rect,
+    Response, Role, Sense, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 /// 太字のフォントの名前 (`fonts` が登録する)
@@ -31,6 +33,9 @@ pub struct Palette {
     pub field: Color32,
     pub field_hover: Color32,
     pub field_active: Color32,
+    /// 操作欄と同じ色の地 (コントローラーの図の枠の中) に置くマスの地。
+    /// `field` のままだと、ライトでは地とほとんど同じ色になって見えない
+    pub side_field: Color32,
     /// 文字 (普通、控えめ、ごく控えめ)
     pub text: Color32,
     pub weak: Color32,
@@ -62,6 +67,7 @@ pub const DARK: Palette = Palette {
     field: rgb(0x272D3B),
     field_hover: rgb(0x323A4C),
     field_active: rgb(0x3D4760),
+    side_field: rgb(0x272D3B),
     text: rgb(0xE8EBF1),
     weak: rgb(0xA7B0C2),
     faint: rgb(0x8590A4),
@@ -83,6 +89,7 @@ pub const LIGHT: Palette = Palette {
     field: rgb(0xECEFF5),
     field_hover: rgb(0xE0E5EF),
     field_active: rgb(0xD0D8E7),
+    side_field: rgb(0xFFFFFF),
     text: rgb(0x1B2130),
     weak: rgb(0x4B5567),
     faint: rgb(0x667083),
@@ -182,6 +189,49 @@ pub fn card(p: &Palette) -> egui::Frame {
 pub fn caption(ui: &mut Ui, text: &str) -> Response {
     let color = palette(ui).weak;
     ui.label(egui::RichText::new(text).font(bold(11.5)).color(color))
+}
+
+/// 折り返して表示する文を組む。
+///
+/// 行の端で機械的に折り返すと、最後の行に 1〜2 文字だけが落ちることがある
+/// (「…閉じてくださ / い。」)。そうなるときは、行の数を増やさない範囲で少し手前から折り返し、
+/// 最後の行にもまとまった長さを残す。
+pub fn wrapped(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let layout = |width: f32| {
+        ui.painter()
+            .layout(text.to_string(), font.clone(), color, width)
+    };
+    let plain = layout(width);
+    if !ends_with_a_stray(&plain, width) {
+        return plain;
+    }
+    let step = (width * 0.03).max(3.0);
+    for i in 1..=12 {
+        let narrow = layout(width - step * i as f32);
+        if narrow.rows.len() != plain.rows.len() {
+            break;
+        }
+        if !ends_with_a_stray(&narrow, width) {
+            return narrow;
+        }
+    }
+    plain
+}
+
+/// 折り返した段落の最後の行が、ごく短いか (幅の 2 割に満たない)。
+fn ends_with_a_stray(galley: &Galley, width: f32) -> bool {
+    let rows = &galley.rows;
+    (1..rows.len()).any(|i| {
+        let continued = !rows[i - 1].ends_with_newline;
+        let last_of_paragraph = rows[i].ends_with_newline || i + 1 == rows.len();
+        continued && last_of_paragraph && rows[i].row.size.x < width * 0.2
+    })
+}
+
+/// 折り返して表示する文 (`wrapped` で組む)。
+pub fn text_block(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
+    let galley = wrapped(ui, text, font, color, ui.available_width());
+    ui.label(galley)
 }
 
 /// いちばん目立たせるボタン (接続)。

@@ -681,3 +681,51 @@ fn a_burst_of_changes_asks_for_one_repaint() {
     assert_eq!(bell.ring(), Some(Duration::from_millis(200)));
     assert_eq!(bell.ring(), None);
 }
+
+/// 折り返した文の最後の行に、1〜2 文字だけが残らない。行の数は増やさない。
+#[test]
+fn wrapped_text_does_not_end_with_a_stray_character() {
+    use crate::theme;
+    use std::cell::RefCell;
+
+    // (最後の行の幅 / 折り返しの幅, 行の数) を、普通の折り返しと整えた折り返しの順に入れる
+    let seen = RefCell::new(Vec::new());
+    let mut harness = Harness::new_ui(|ui| {
+        let font = theme::regular(13.5);
+        let color = egui::Color32::WHITE;
+        let measure = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), color)
+                .size()
+                .x
+        };
+        let text = "aaaa bbbb cccc dddd eeee ffff gggg hhhh i";
+        // 最後の 1 文字だけが次の行に落ちる幅 (行末の空白までは収まる)
+        let width = measure("aaaa bbbb cccc dddd eeee ffff gggg hhhh ") + 1.0;
+        let plain = ui
+            .painter()
+            .layout(text.to_string(), font.clone(), color, width);
+        let tidy = theme::wrapped(ui, text, font.clone(), color, width);
+        // わざと改行して短くした行は、そのままにする
+        let untouched = theme::wrapped(ui, "aaaa bbbb cccc\ndddd", font.clone(), color, width);
+        let summary = |galley: &egui::Galley| {
+            let last = galley.rows.last().map_or(0.0, |row| row.row.size.x);
+            (last / width, galley.rows.len(), galley.size().x)
+        };
+        *seen.borrow_mut() = vec![summary(&plain), summary(&tidy), summary(&untouched)];
+    });
+    harness.run();
+    drop(harness);
+    let seen = seen.into_inner();
+    let (plain, tidy, untouched) = (seen[0], seen[1], seen[2]);
+    assert_eq!(plain.1, 2, "前提: 普通に折り返すと 2 行になる");
+    assert!(plain.0 < 0.1, "前提: 普通に折り返すと最後の行が短い");
+    assert_eq!(tidy.1, 2, "行の数は増やさない");
+    assert!(tidy.0 >= 0.2, "最後の行が短いまま: {tidy:?}");
+    assert!(tidy.2 < plain.2, "少し手前で折り返している");
+    assert_eq!(untouched.1, 2);
+    assert!(
+        untouched.0 < 0.2,
+        "改行で区切った行まで詰め直している: {untouched:?}"
+    );
+}

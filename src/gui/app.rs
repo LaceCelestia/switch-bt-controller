@@ -710,7 +710,7 @@ impl GuiApp {
                 } else {
                     p.weak
                 };
-                ui.label(RichText::new(guide).color(color));
+                theme::text_block(ui, &guide, regular(13.5), color);
             }
             if snap.registering() {
                 ui.add_space(2.0);
@@ -741,7 +741,7 @@ impl GuiApp {
                 });
             }
             if let Some(e) = &snap.error {
-                ui.label(RichText::new(e).color(p.bad));
+                theme::text_block(ui, e, regular(13.5), p.bad);
             }
         });
     }
@@ -860,7 +860,9 @@ impl GuiApp {
             if theme::switch_row(ui, &mut on, "AI・外部ツールからの\n操作を受け付ける").changed() {
                 self.set_api(on);
             }
-            let small = |text: String, color: Color32| RichText::new(text).small().color(color);
+            let small = |ui: &mut egui::Ui, text: &str, color: Color32| {
+                theme::text_block(ui, text, regular(11.5), color)
+            };
             if let Some(port) = self.api_port() {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
@@ -872,13 +874,14 @@ impl GuiApp {
                     );
                 });
                 let activity = self.service.activity();
-                ui.label(match &activity.last {
+                match &activity.last {
                     Some((_, what)) => small(
-                        format!("最後の操作: {what} (計 {} 回)", activity.count),
+                        ui,
+                        &format!("最後の操作: {what} (計 {} 回)", activity.count),
                         p.weak,
                     ),
-                    None => small("まだ操作は届いていません".to_string(), p.faint),
-                });
+                    None => small(ui, "まだ操作は届いていません", p.faint),
+                };
                 let copied = self
                     .copied
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
@@ -912,12 +915,13 @@ impl GuiApp {
                     }
                 }
             } else if let Some(e) = &self.api_error {
-                ui.label(small(e.clone(), p.bad));
+                small(ui, e, p.bad);
             } else {
-                ui.label(small(
-                    "オンにすると、この PC で動く AI や\nスクリプトから操作できます。".to_string(),
+                small(
+                    ui,
+                    "オンにすると、この PC で動く AI や\nスクリプトから操作できます。",
                     p.faint,
-                ));
+                );
             }
         });
     }
@@ -999,15 +1003,14 @@ impl GuiApp {
                 }
             });
         });
-        ui.label(
-            RichText::new(
-                "マスをクリックして、割り当てたいキーやボタンを押します。右クリックで解除、Esc で取り消し。変更はすぐ保存されます。",
-            )
-            .small()
-            .color(p.weak),
+        theme::text_block(
+            ui,
+            "マスをクリックして、割り当てたいキーやボタンを押します。右クリックで解除、Esc で取り消し。変更はすぐ保存されます。",
+            regular(11.5),
+            p.weak,
         );
         if let Some(notice) = &snap.map_notice {
-            ui.label(RichText::new(notice).color(p.warn));
+            theme::text_block(ui, notice, regular(13.5), p.warn);
         }
         ui.add_space(6.0);
 
@@ -1098,6 +1101,11 @@ impl GuiApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("スティックの遊び").small().color(p.weak));
+                    // この枠の地は操作欄と同じ色なので、標準の色のままだと、ライトでは
+                    // スライダーの溝と数値のマスが地に埋もれて見えない
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.bg_fill = p.field_active;
+                    widgets.inactive.weak_bg_fill = p.side_field;
                     let mut percent = (view.mapping.deadzone * 100.0).round() as u32;
                     ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
                     let slider = ui
@@ -1111,12 +1119,11 @@ impl GuiApp {
                     }
                 });
             });
-        ui.label(
-            RichText::new(
-                "図は、Switch へ送っている入力を表します。図のボタンをクリックしても割り当てできます。",
-            )
-            .small()
-            .color(p.faint),
+        theme::text_block(
+            ui,
+            "図は、Switch へ送っている入力を表します。\n図のボタンをクリックしても割り当てできます。",
+            regular(11.5),
+            p.faint,
         );
     }
 
