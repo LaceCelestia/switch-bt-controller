@@ -16,6 +16,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Test
+        env:
+          # クリップボードを書き換えるテストも実行する (開発中の PC では省略される)
+          SBC_TEST_CLIPBOARD: "1"
         run: cargo test
 
       # コンソールのキー入力のテストは、コンソールを開けない環境では省略される。どちらだったかをログに残す
@@ -25,6 +28,47 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      - name: Sizes
+        shell: pwsh
+        run: |
+          Get-Item target/release/*.exe | ForEach-Object { "{0}: {1:N0} bytes" -f $_.Name, $_.Length }
+
+      # 画面付き版を既定の大きさ (1240x760) で出せるよう、画面を広げておく
+      - name: Display
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "画面の解像度を変えられません: $_" }
+          Add-Type -AssemblyName System.Windows.Forms
+          Write-Host ("screen: {0}" -f [System.Windows.Forms.Screen]::PrimaryScreen.Bounds)
+
+      # コマンド、ローカル API、MCP サーバー、画面付き版 (起動確認と、待機中の CPU 使用率) を確かめる
       - name: Smoke test
         shell: pwsh
         run: ./scripts/smoke-test.ps1 -Exe target/release/switch-bt-controller.exe -Gui target/release/switch-bt-controller-gui.exe
+
+      # 実際の Windows での見た目を確かめられるよう、画面を PNG にして Base64 でログへ書き出す
+      - name: GUI screenshots
+        shell: pwsh
+        run: |
+          ./scripts/screenshots.ps1 -Gui target/release/switch-bt-controller-gui.exe -Out target/screenshots -Print
+
+      # (一時的) 前の版 v0.4.1 を同じ環境で動かし、待機中の負荷と起動の速さを比べられるようにする
+      - name: Idle load of v0.4.1 (for comparison)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+          Invoke-WebRequest "https://github.com/LaceCelestia/switch-bt-controller/releases/download/v0.4.1/switch-bt-controller-v0.4.1-win64.zip" -OutFile old.zip
+          Expand-Archive old.zip -DestinationPath old
+          Get-ChildItem -Recurse old -Filter *.exe | ForEach-Object { "{0}: {1:N0} bytes" -f $_.Name, $_.Length }
+          $gui = (Get-ChildItem -Recurse old -Filter switch-bt-controller-gui.exe | Select-Object -First 1).FullName
+          $data = Join-Path $env:RUNNER_TEMP "old-data"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $p = Start-Process -FilePath $gui -ArgumentList @("--fake-engine", "--data-dir", "`"$data`"") -PassThru
+          Start-Sleep -Seconds 6
+          $p.Refresh(); $before = $p.TotalProcessorTime
+          Start-Sleep -Seconds 10
+          $p.Refresh(); $used = ($p.TotalProcessorTime - $before).TotalMilliseconds
+          Write-Host ("v0.4.1 idle CPU: {0} % of one core, working set: {1} MB" -f [math]::Round($used / 100, 1), [math]::Round($p.WorkingSet64 / 1MB, 1))
+          Stop-Process -Id $p.Id -Force
+          Get-Content -Encoding UTF8 (Join-Path $data "switch-bt-controller-gui.log") | Select-Object -First 12

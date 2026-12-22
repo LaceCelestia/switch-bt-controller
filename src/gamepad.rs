@@ -126,6 +126,9 @@ pub struct PadPoll {
     pub joy_ids: Option<(u16, u16)>,
 }
 
+/// 使っているパッドを表す値 (XInput の番号と、ジョイスティックの番号・USB ID)。
+pub type Identity = (Option<u32>, Option<(u32, (u16, u16))>);
+
 /// つながっているゲームパッドを見つけて読み続ける。
 pub struct Gamepads {
     #[cfg(windows)]
@@ -162,6 +165,14 @@ impl Gamepads {
             (Some(pad), Some(joy)) => Some(format!("{pad}、{joy}")),
             (pad, joy) => pad.or(joy),
         }
+    }
+
+    /// 使っているパッドを表す値。説明 (`label`) を作り直す必要があるかを安く調べるのに使う。
+    pub fn identity(&self) -> Identity {
+        (
+            self.pad_index,
+            self.joy.as_ref().map(|(id, _, ids)| (*id, *ids)),
+        )
     }
 
     /// 今の状態を読む。want_joy が false なら XInput 非対応パッドは探さない。

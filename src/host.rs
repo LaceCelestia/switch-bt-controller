@@ -9,6 +9,7 @@
 //! イベント駆動の作りで、内部ではブロックしない。
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -134,6 +135,9 @@ pub struct Host {
     events: VecDeque<HostEvent>,
     /// 送信に失敗した場合のエラー (メインループが拾って終了する)
     pub fatal: Option<String>,
+    /// 振動の指示をログに書いた時刻と、それ以降に省いた数
+    rumble_logged: Option<Instant>,
+    rumble_skipped: u32,
 }
 
 fn le16(b: &[u8], i: usize) -> u16 {
@@ -159,7 +163,35 @@ impl Host {
             next_sig_id: 1,
             events: VecDeque::new(),
             fatal: None,
+            rumble_logged: None,
+            rumble_skipped: 0,
         }
+    }
+
+    /// 受け取った HID レポートを詳細ログに書く。
+    /// Switch は振動の指示 (0x10) を絶えず送ってくる。全部書くとログが際限なく大きくなるので、
+    /// 1 秒に 1 個だけ書き、その間に省いた数を添える。
+    fn trace_hid_in(&mut self, payload: &[u8]) {
+        if !log::log_enabled!(log::Level::Trace) {
+            return;
+        }
+        if !payload.starts_with(&[0xA2, 0x10]) {
+            log::trace!("HID< {:02X?}", payload);
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .rumble_logged
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            self.rumble_skipped += 1;
+            return;
+        }
+        match std::mem::take(&mut self.rumble_skipped) {
+            0 => log::trace!("HID< {:02X?}", payload),
+            n => log::trace!("HID< {:02X?} (この前の振動の指示 {n} 個は省略)", payload),
+        }
+        self.rumble_logged = Some(now);
     }
 
     pub fn poll(&mut self) -> Option<HostEvent> {
@@ -633,7 +665,7 @@ impl Host {
                 }
             }
             PSM_HID_INTERRUPT => {
-                log::trace!("HID< {:02X?}", payload);
+                self.trace_hid_in(payload);
                 self.events
                     .push_back(HostEvent::Interrupt(payload.to_vec()));
             }

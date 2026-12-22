@@ -1,68 +1,45 @@
-//! 画面本体。接続の操作、キーコンフィグ、入力の確認を 1 つのウィンドウにまとめる。
+//! 画面本体。左に接続まわりの操作、右にキーコンフィグとコントローラーの図を置く。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{
+    self, Align, Align2, Color32, Layout, Margin, RichText, Role, Sense, Stroke, WidgetInfo, vec2,
+};
 
-use switch_bt_controller::engine::{Hints, Options, Phase, Start, Status};
-use switch_bt_controller::files;
+use switch_bt_controller::engine::{Phase, Start};
 use switch_bt_controller::gamepad::JoyModel;
 use switch_bt_controller::logger::LogLines;
-use switch_bt_controller::mapping::{self, Class, Dir, Mapping, PadState, Source, Target};
+use switch_bt_controller::mapping::{Class, Dir, Mapping, PadState, Source, Target};
+use switch_bt_controller::mixer::{Capture, Captured, Shared};
 use switch_bt_controller::msg::ConsoleMsg;
+use switch_bt_controller::notify::Notifier;
 use switch_bt_controller::procon::{Buttons, Kind};
-use switch_bt_controller::usb;
+use switch_bt_controller::service::{Config, DeviceEntry, Lister, Service, Snapshot};
+use switch_bt_controller::session::Starter;
+use switch_bt_controller::{api, http};
 
+use crate::clipboard;
 use crate::labels::{source_label, target_label};
-use crate::session::{Session, Starter};
-use crate::settings::Settings;
-use crate::worker::{Captured, Shared};
-
-const GREEN: Color32 = Color32::from_rgb(0x2E, 0xA0, 0x43);
-const AMBER: Color32 = Color32::from_rgb(0xD2, 0x99, 0x22);
-const RED: Color32 = Color32::from_rgb(0xE5, 0x53, 0x4B);
-const GRAY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
+use crate::pad_view::{PadView, target_active};
+use crate::settings::{Settings, ThemeChoice};
+use crate::theme::{self, Palette, bold, regular};
 
 /// 画面のボタンから押すときの長さ
 const TAP: Duration = Duration::from_millis(150);
 
-/// 割り当て表のマスの高さと、マス同士の間隔
-const CELL_HEIGHT: f32 = 22.0;
-const TABLE_SPACING: egui::Vec2 = egui::vec2(8.0, 3.0);
-
-/// 見つかった Bluetooth USB デバイス。
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceEntry {
-    /// VID:PID
-    pub id: (u16, u16),
-    pub name: String,
-    /// ドライバが WinUSB に置き換えられていて、このツールから開ける
-    pub usable: bool,
-}
-
-/// デバイスの一覧を調べる関数 (テストでは偽物に差し替える)。
-pub type Lister = Box<dyn FnMut() -> Result<Vec<DeviceEntry>, String>>;
-
-pub fn real_devices() -> Result<Vec<DeviceEntry>, String> {
-    let list = usb::list_devices().map_err(|e| format!("{e:#}"))?;
-    Ok(list
-        .iter()
-        .map(|d| DeviceEntry {
-            id: (d.vendor_id(), d.product_id()),
-            name: format!(
-                "{} {}",
-                d.manufacturer_string().unwrap_or(""),
-                d.product_string().unwrap_or("")
-            )
-            .trim()
-            .to_string(),
-            usable: usb::is_usable(d),
-        })
-        .collect())
-}
+/// 左の操作欄の幅
+const SIDE_WIDTH: f32 = 300.0;
+/// 割り当て表の 1 行の高さ、操作の名前の幅、マス同士の間隔
+const ROW_HEIGHT: f32 = 28.0;
+const ROW_LABEL: f32 = 84.0;
+const CELL_GAP: f32 = 4.0;
+/// 割り当て表 1 つの幅の下限 (見出しの「パッド (Xbox 系)」がマスの幅に収まる大きさ) と、
+/// コントローラーの図の幅の下限。両方を置けないほど狭いときは、図を出さずに表を広く使う
+const TABLE_MIN: f32 = 276.0;
+const PAD_VIEW_MIN: f32 = 240.0;
 
 fn device_label(d: &DeviceEntry) -> String {
     let mut s = format!("{:04X}:{:04X} {}", d.id.0, d.id.1, d.name);
@@ -70,44 +47,6 @@ fn device_label(d: &DeviceEntry) -> String {
         s.push_str(" (WinUSB ではありません)");
     }
     s
-}
-
-/// 使うドングルを決める。wanted が None なら、開けるものがちょうど 1 個のときにそれを選ぶ。
-pub fn choose_device(
-    devices: &[DeviceEntry],
-    wanted: Option<(u16, u16)>,
-) -> Result<(u16, u16), String> {
-    const ZADIG: &str =
-        "Zadig でそのドングルのドライバを WinUSB に置き換えてから「再検索」を押してください";
-    match wanted {
-        Some(id) => match devices.iter().find(|d| d.id == id) {
-            Some(d) if d.usable => Ok(id),
-            Some(_) => Err(format!(
-                "選んだドングルのドライバが WinUSB ではありません。{ZADIG}。"
-            )),
-            None => Err(format!(
-                "選んだドングル ({:04X}:{:04X}) が見つかりません。挿し直して「再検索」を押すか、「自動」に戻してください。",
-                id.0, id.1
-            )),
-        },
-        None => {
-            let usable: Vec<&DeviceEntry> = devices.iter().filter(|d| d.usable).collect();
-            match (devices.len(), usable.as_slice()) {
-                (0, _) => Err(
-                    "Bluetooth の USB ドングルが見つかりません。ドングルを挿して「再検索」を押してください。"
-                        .to_string(),
-                ),
-                (_, [only]) => Ok(only.id),
-                (_, []) => Err(format!(
-                    "WinUSB に置き換えたドングルがありません。専用にするドングルを決め、{ZADIG}。"
-                )),
-                _ => Err(
-                    "使えるドングルが複数あります。「ドングル」で使うものを選んでください。"
-                        .to_string(),
-                ),
-            }
-        }
-    }
 }
 
 /// 起動確認 (`--self-test`): 画面を出し、偽の接続でひと通り動かしてから自分で閉じる。
@@ -132,6 +71,64 @@ impl SelfTest {
     }
 }
 
+/// 画面の保存 (`--screenshot`): 画面が落ち着いたら PNG に書き出して自分で閉じる。
+pub struct Shot {
+    path: PathBuf,
+    frames: u32,
+    started: Instant,
+    asked: bool,
+    image: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+}
+
+impl Shot {
+    pub fn new(path: PathBuf) -> Shot {
+        Shot {
+            path,
+            frames: 0,
+            started: Instant::now(),
+            asked: false,
+            image: Arc::default(),
+        }
+    }
+}
+
+/// 見本の表示 (`--demo`): 偽の接続につなぎ、いくつか入力を入れた状態にする。
+#[derive(Default)]
+pub struct Demo {
+    frames: u32,
+    stage: u8,
+    /// 入力を入れ終えた時刻
+    done: Option<Instant>,
+}
+
+/// 描き直しの頼み方。接続の状態、入力、ログが変わるたびに鳴らされるが、
+/// 1 回の描き直しにつき 1 回だけ頼む (頼んだきり描かれない間に、頼みごとを溜めない)。
+#[derive(Clone, Default)]
+pub struct RepaintBell {
+    /// 描き直しを頼んであって、まだ描いていない
+    pending: Arc<AtomicBool>,
+    /// このウィンドウが他のウィンドウの後ろにある
+    background: Arc<AtomicBool>,
+}
+
+impl RepaintBell {
+    /// 何かが変わった。描き直しを頼むべきなら、それまでの待ち時間を返す。
+    /// 入力の様子は、前面にあるときは毎秒 30 回まで、他のウィンドウの後ろでは毎秒 5 回まで描く。
+    pub fn ring(&self) -> Option<Duration> {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let background = self.background.load(Ordering::Relaxed);
+        Some(Duration::from_millis(if background { 200 } else { 33 }))
+    }
+
+    /// 描き直しが始まった。ここから先の変化は、次の描き直しで出す。
+    pub fn painted(&self, focused: bool) {
+        self.pending.store(false, Ordering::Release);
+        self.background.store(!focused, Ordering::Relaxed);
+    }
+}
+
 /// 描画に使う、入力スレッドと共有している状態の写し。
 struct View {
     mapping: Mapping,
@@ -144,87 +141,121 @@ struct View {
     joy_model: JoyModel,
 }
 
-pub struct GuiApp {
-    /// 設定・割り当て・ペアリング情報を置く場所 (普通は exe と同じ場所)
-    base: PathBuf,
-    settings: Settings,
-    shared: Arc<Mutex<Shared>>,
-    logs: LogLines,
-    starter: Starter,
-    lister: Lister,
-    devices: Vec<DeviceEntry>,
-    session: Option<Session>,
-    /// 切断を頼んで、止まるのを待っている
-    stopping: bool,
-    was_ready: bool,
-    /// ペアリング済みの Switch がある
-    paired: bool,
-    /// 接続まわりのエラー
-    error: Option<String>,
-    /// 割り当てファイルまわりの知らせ
-    map_notice: Option<String>,
-    /// 割り当てる入力を待っているマス (操作, キーボードか)
-    capture: Option<(Target, bool)>,
-    pub self_test: Option<SelfTest>,
-    renderer_logged: bool,
-    size_checked: bool,
+/// 割り当て表の 1 行と、行のまとまり。
+struct Row {
+    target: Target,
+    label: String,
 }
 
-fn has_stick(kind: Kind, right: bool) -> bool {
-    if right {
-        kind.has_right_stick()
-    } else {
-        kind.has_left_stick()
+struct Group {
+    /// まとまりの見出し。空なら出さない
+    title: &'static str,
+    rows: Vec<Row>,
+}
+
+fn dir_label(dir: Dir) -> &'static str {
+    match dir {
+        Dir::Up => "↑ 上",
+        Dir::Down => "↓ 下",
+        Dir::Left => "← 左",
+        Dir::Right => "→ 右",
     }
 }
 
-/// 表の左の列 (ボタン) と右の列 (スティックと十字ボタン) に分ける。
-fn split_targets(kind: Kind) -> (Vec<Target>, Vec<Target>) {
+/// 表の左の列と右の列に出す操作。Pro コントローラーは、左手側と右手側に分ける。
+fn groups(kind: Kind) -> [Vec<Group>; 2] {
     let button = |name: &str| Buttons::lookup(name, kind).ok().map(Target::Button);
-    let left = [
-        "a", "b", "x", "y", "l", "r", "zl", "zr", "sl", "sr", "plus", "minus", "home", "capture",
-    ]
-    .iter()
-    .filter_map(|n| button(n))
-    .collect();
-    let mut right = Vec::new();
-    for (side, push) in [(false, "lstick"), (true, "rstick")] {
-        if has_stick(kind, side) {
-            right.extend(Dir::ALL.map(|dir| Target::Stick { right: side, dir }));
-            right.extend(button(push));
-        }
-    }
-    right.extend(
-        ["up", "down", "left", "right"]
+    let buttons = |names: &[&str]| Group {
+        title: "",
+        rows: names
             .iter()
-            .filter_map(|n| button(n)),
-    );
-    (left, right)
+            .filter_map(|n| button(n))
+            .map(|target| Row {
+                target,
+                label: target_label(target),
+            })
+            .collect(),
+    };
+    let stick = |right: bool| {
+        let mut rows: Vec<Row> = Dir::ALL
+            .iter()
+            .map(|&dir| Row {
+                target: Target::Stick { right, dir },
+                label: dir_label(dir).to_string(),
+            })
+            .collect();
+        rows.extend(
+            button(if right { "rstick" } else { "lstick" }).map(|target| Row {
+                target,
+                label: "押し込み".to_string(),
+            }),
+        );
+        Group {
+            title: if right {
+                "R スティック"
+            } else {
+                "L スティック"
+            },
+            rows,
+        }
+    };
+    let dpad = || Group {
+        title: "十字ボタン",
+        rows: [
+            ("up", Dir::Up),
+            ("down", Dir::Down),
+            ("left", Dir::Left),
+            ("right", Dir::Right),
+        ]
+        .iter()
+        .filter_map(|(name, dir)| {
+            Some(Row {
+                target: button(name)?,
+                label: dir_label(*dir).to_string(),
+            })
+        })
+        .collect(),
+    };
+    match kind {
+        Kind::Pro => [
+            vec![
+                buttons(&["l", "zl"]),
+                stick(false),
+                dpad(),
+                buttons(&["minus", "capture"]),
+            ],
+            vec![
+                buttons(&["r", "zr"]),
+                buttons(&["a", "b", "x", "y"]),
+                stick(true),
+                buttons(&["plus", "home"]),
+            ],
+        ],
+        Kind::JoyConL => [
+            vec![
+                buttons(&["l", "zl"]),
+                buttons(&["sl", "sr"]),
+                buttons(&["minus", "capture"]),
+            ],
+            vec![stick(false), dpad()],
+        ],
+        Kind::JoyConR => [
+            vec![
+                buttons(&["r", "zr"]),
+                buttons(&["a", "b", "x", "y"]),
+                buttons(&["sl", "sr"]),
+            ],
+            vec![stick(true), buttons(&["plus", "home"])],
+        ],
+    }
 }
 
-/// その操作が今 Switch へ送られているか。
 /// 割り当て表のゲームパッドの列の見出し。どのパッドの割り当てを出しているかを添える。
 fn pad_column_title(view: &View) -> &'static str {
     match (view.pad_class, view.joy_model.name()) {
         (Class::Joy, Some(name)) => name,
         (Class::Joy, None) => "パッド (その他)",
         _ => "パッド (Xbox 系)",
-    }
-}
-
-fn target_active(state: &PadState, target: Target) -> bool {
-    match target {
-        Target::Button(b) => (0..3).all(|i| state.buttons.0[i] & b.0[i] == b.0[i]),
-        Target::Stick { right, dir } => {
-            let (x, y) = if right { state.right } else { state.left };
-            let v = match dir {
-                Dir::Up => y,
-                Dir::Down => -y,
-                Dir::Left => -x,
-                Dir::Right => x,
-            };
-            v > 0.3
-        }
     }
 }
 
@@ -277,214 +308,222 @@ fn vk_of(key: egui::Key) -> Option<u16> {
     })
 }
 
+/// ログの 1 行の色。
+fn log_color(p: &Palette, line: &str) -> Color32 {
+    if line.starts_with("[エラー]") {
+        p.bad
+    } else if line.starts_with("[警告]") {
+        p.warn
+    } else {
+        p.weak
+    }
+}
+
+/// AI のアプリ (Claude Desktop など) の設定に貼り付ける、MCP サーバーの登録内容。
+fn mcp_config(port: u16) -> String {
+    let name = if cfg!(windows) {
+        "switch-bt-controller.exe"
+    } else {
+        "switch-bt-controller"
+    };
+    // コマンドライン版は、この画面付き版と同じ場所にある
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name));
+    let mut args = vec!["mcp".to_string()];
+    if port != api::DEFAULT_PORT {
+        args.extend(["--port".to_string(), port.to_string()]);
+    }
+    let config = serde_json::json!({
+        "mcpServers": {
+            api::APP: { "command": exe.display().to_string(), "args": args }
+        }
+    });
+    serde_json::to_string_pretty(&config).unwrap_or_default()
+}
+
+pub struct GuiApp {
+    /// 接続と入力の処理 (AI・外部ツール向けの受付口と共用)
+    service: Arc<Service>,
+    settings: Settings,
+    logs: LogLines,
+    /// 割り当てる入力を待っているマス (操作, 待っている入力の種類)
+    capture: Option<(Target, Capture)>,
+    /// AI・外部ツール向けの受付口。受け付けていなければ None
+    api: Option<http::Server>,
+    api_error: Option<String>,
+    /// MCP の設定をコピーした時刻 (しばらく「コピーしました」と出す)
+    copied: Option<Instant>,
+    bell: RepaintBell,
+    pub self_test: Option<SelfTest>,
+    pub shot: Option<Shot>,
+    pub demo: Option<Demo>,
+    renderer_logged: bool,
+    size_checked: bool,
+}
+
 impl GuiApp {
     pub fn new(base: PathBuf, logs: LogLines, starter: Starter, lister: Lister) -> GuiApp {
         let settings = Settings::load(&base.join("gui-settings.txt"));
-        let mut shared = Shared::new(Mapping::default_for(settings.kind, false));
-        shared.background_keys = settings.background_keys;
+        let mut config = Config::new(base, settings.kind);
+        config.device = settings.device;
+        let service = Service::new(config, starter, lister);
+        service.shared().lock().unwrap().background_keys = settings.background_keys;
         let mut app = GuiApp {
-            base,
+            service,
             settings,
-            shared: Arc::new(Mutex::new(shared)),
             logs,
-            starter,
-            lister,
-            devices: Vec::new(),
-            session: None,
-            stopping: false,
-            was_ready: false,
-            paired: false,
-            error: None,
-            map_notice: None,
             capture: None,
+            api: None,
+            api_error: None,
+            copied: None,
+            bell: RepaintBell::default(),
             self_test: None,
+            shot: None,
+            demo: None,
             renderer_logged: false,
             size_checked: false,
         };
-        app.load_mapping();
-        app.refresh_devices();
+        if app.settings.api {
+            app.start_api();
+        }
         app
+    }
+
+    /// 接続の状態、入力、ログが変わったときだけ描き直すようにし、配色の設定を反映する。
+    /// (操作が無い間は何も描かないので、待機中の負荷がほぼ無くなる)
+    pub fn attach(&self, ctx: &egui::Context, log_bell: &Notifier) {
+        ctx.set_theme(self.settings.theme.preference());
+        let (ctx, bell) = (ctx.clone(), self.bell.clone());
+        let ring = move || {
+            if let Some(wait) = bell.ring() {
+                ctx.request_repaint_after(wait);
+            }
+        };
+        self.service.notifier().set(ring.clone());
+        log_bell.set(ring);
     }
 
     /// 入力スレッドと共有する状態。
     pub fn shared(&self) -> Arc<Mutex<Shared>> {
-        self.shared.clone()
-    }
-
-    fn kind(&self) -> Kind {
-        self.settings.kind
-    }
-
-    fn mapping_path(&self) -> PathBuf {
-        files::mapping_path(&self.base, self.kind())
+        self.service.shared()
     }
 
     fn save_settings(&self) {
-        self.settings.save(&self.base.join("gui-settings.txt"));
-    }
-
-    /// 今のコントローラーの割り当てファイルを読み込む。
-    fn load_mapping(&mut self) {
-        let kind = self.kind();
-        let (mapping, notice) = match files::load_mapping(&self.mapping_path(), kind, false) {
-            Ok((m, _)) => (m, None),
-            Err(e) => (
-                Mapping::default_for(kind, false),
-                Some(format!(
-                    "{e:#}。既定の割り当てを表示しています (ここで変更するとファイルを上書きします)"
-                )),
-            ),
-        };
-        self.map_notice = notice;
-        self.capture = None;
-        self.paired = files::pairing_path(&self.base, kind).exists();
-        let mut sh = self.shared.lock().unwrap();
-        sh.mapping = mapping;
-        sh.capture = None;
-        sh.captured = None;
+        self.settings
+            .save(&self.service.base().join("gui-settings.txt"));
     }
 
     pub fn set_kind(&mut self, kind: Kind) {
-        if kind == self.kind() || self.session.is_some() {
-            return;
+        if kind != self.settings.kind && self.service.set_kind(kind) {
+            self.settings.kind = kind;
+            self.save_settings();
+            self.capture = None;
         }
-        self.settings.kind = kind;
-        self.save_settings();
-        self.load_mapping();
     }
 
-    fn refresh_devices(&mut self) {
-        match (self.lister)() {
-            Ok(list) => self.devices = list,
+    fn start_api(&mut self) {
+        match http::Server::start(self.service.clone(), self.settings.api_port) {
+            Ok(server) => {
+                log::info!(
+                    "AI・外部ツールからの操作を受け付けます (http://127.0.0.1:{})",
+                    server.port()
+                );
+                self.api = Some(server);
+            }
             Err(e) => {
-                self.devices.clear();
-                self.error = Some(e);
+                self.api_error = Some(format!(
+                    "受付を始められません (ポート {}): {e}",
+                    self.settings.api_port
+                ));
             }
         }
     }
 
-    /// 割り当てを書き換えて、ファイルに保存する。
-    fn edit_mapping(&mut self, edit: impl FnOnce(&mut Mapping)) {
-        let path = self.mapping_path();
-        let mut sh = self.shared.lock().unwrap();
-        edit(&mut sh.mapping);
-        self.map_notice = sh.mapping.save(&path).err();
+    /// AI・外部ツールからの操作を受け付けるかどうかを切り替える。
+    pub fn set_api(&mut self, on: bool) {
+        self.settings.api = on;
+        self.save_settings();
+        self.api_error = None;
+        if self.api.take().is_some() {
+            // 受付を止めたら、AI が押したままにしていた入力も離す
+            self.service.stop_scripts();
+            log::info!("AI・外部ツールからの操作の受付を止めました");
+        }
+        if on {
+            self.start_api();
+        }
     }
 
-    pub fn begin_capture(&mut self, target: Target, keyboard: bool) {
-        self.capture = Some((target, keyboard));
-        let mut sh = self.shared.lock().unwrap();
-        sh.capture = Some(keyboard);
+    /// 受付口のポート番号 (受け付けていなければ None)。
+    pub fn api_port(&self) -> Option<u16> {
+        self.api.as_ref().map(http::Server::port)
+    }
+
+    pub fn begin_capture(&mut self, target: Target, capture: Capture) {
+        self.capture = Some((target, capture));
+        let shared = self.shared();
+        let mut sh = shared.lock().unwrap();
+        sh.capture = Some(capture);
         sh.captured = None;
+        sh.wake();
     }
 
     pub fn cancel_capture(&mut self) {
         self.capture = None;
-        let mut sh = self.shared.lock().unwrap();
+        let shared = self.shared();
+        let mut sh = shared.lock().unwrap();
         sh.capture = None;
         sh.captured = None;
     }
 
     /// 入力スレッドが見つけた入力を、待っていたマスに割り当てる。
     fn poll_capture(&mut self) {
-        let captured = self.shared.lock().unwrap().captured.take();
+        let captured = self.shared().lock().unwrap().captured.take();
         let (Some(captured), Some((target, _))) = (captured, self.capture) else {
             return;
         };
         self.capture = None;
         if let Captured::Source(source) = captured {
-            self.edit_mapping(|m| m.assign(source, target));
+            self.service.edit_mapping(|m| m.assign(source, target));
         }
     }
 
     pub fn connect(&mut self, start: Start) {
-        if self.session.is_some() {
-            return;
-        }
-        self.error = None;
-        self.refresh_devices();
-        // ドングルに問題があるときは始めない (何が問題かは案内の欄に出ている)
-        let Ok(device) = choose_device(&self.devices, self.settings.device) else {
-            return;
-        };
-        let kind = self.kind();
-        let session = (self.starter)(Options {
-            kind,
-            device: Some(device),
-            fw: None,
-            fw_config: None,
-            pairing_file: files::pairing_path(&self.base, kind),
-            start,
-            hints: Hints::Gui,
-        });
-        let mut sh = self.shared.lock().unwrap();
-        sh.engine = Some(session.tx.clone());
-        sh.engine_gen += 1;
-        drop(sh);
-        self.session = Some(session);
-        self.stopping = false;
-        self.was_ready = false;
+        // ドングルに問題があるときは始まらない (何が問題かは案内に出ている)
+        let _ = self.service.connect(start);
     }
 
     pub fn disconnect(&mut self) {
-        if let Some(session) = &self.session {
-            session.request_stop();
-            self.stopping = true;
-        }
-    }
-
-    /// 接続の進み具合を見て、終わっていたら片付ける。
-    fn poll_session(&mut self) {
-        let Some(session) = &self.session else { return };
-        if let Some(result) = session.finished() {
-            if let (Err(e), false) = (result, self.stopping) {
-                self.error = Some(e);
-            }
-            self.session = None;
-            self.stopping = false;
-            self.was_ready = false;
-            self.paired = files::pairing_path(&self.base, self.kind()).exists();
-            self.shared.lock().unwrap().engine = None;
-            return;
-        }
-        let ready = matches!(session.status().phase, Phase::Ready { .. });
-        if ready && !self.was_ready {
-            // 認識された時点の入力を送り直す (つながる途中で押していたキーを取りこぼさない)
-            self.shared.lock().unwrap().engine_gen += 1;
-        }
-        self.was_ready = ready;
+        self.service.disconnect();
     }
 
     /// 画面のボタンから、ボタンを短く押す。
     fn tap(&mut self, names: &[&str]) {
         let until = Instant::now() + TAP;
-        let kind = self.kind();
-        let mut sh = self.shared.lock().unwrap();
+        let kind = self.settings.kind;
+        let shared = self.shared();
+        let mut sh = shared.lock().unwrap();
         for name in names {
             if let Ok(b) = Buttons::lookup(name, kind) {
                 sh.taps.push((b, until));
             }
         }
+        sh.wake();
     }
 
-    /// 終了するとき: 接続を切り、入力スレッドを止める。
+    /// 終了するとき: 受付を止め、接続を切り、入力スレッドを止める。
     pub fn shutdown(&mut self) {
-        if let Some(session) = self.session.take() {
-            session.request_stop();
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            while session.finished().is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let mut sh = self.shared.lock().unwrap();
-        sh.engine = None;
-        sh.quit = true;
+        self.api = None;
+        self.service.shutdown();
     }
 
     /// キー入力は Switch の操作に使うので、画面の部品 (ボタンの決定やフォーカス移動) には渡さない。
     /// Windows 以外では、ここで受け取ったキーをキーボード入力として使う。
     pub fn filter_keys(&mut self, raw: &mut egui::RawInput) {
-        let mut sh = self.shared.lock().unwrap();
+        let shared = self.shared();
+        let mut sh = shared.lock().unwrap();
         for event in &raw.events {
             match event {
                 egui::Event::Key { key, pressed, .. } => {
@@ -505,73 +544,74 @@ impl GuiApp {
             .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
     }
 
+    fn view(&self) -> View {
+        let shared = self.shared();
+        let sh = shared.lock().unwrap();
+        View {
+            mapping: sh.mapping.clone(),
+            active: sh.active.clone(),
+            state: sh.state,
+            pad_label: sh.pad_label.clone(),
+            pad_class: sh.pad_class,
+            joy_model: sh.joy_ids.map_or(JoyModel::Other, JoyModel::from_ids),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.poll_session();
+        self.bell.painted(ui.input(|i| i.focused));
         self.poll_capture();
-        let view = {
-            let sh = self.shared.lock().unwrap();
-            View {
-                mapping: sh.mapping.clone(),
-                active: sh.active.clone(),
-                state: sh.state,
-                pad_label: sh.pad_label.clone(),
-                pad_class: sh.pad_class,
-                joy_model: sh.joy_ids.map_or(JoyModel::Other, JoyModel::from_ids),
-            }
-        };
-        egui::Panel::top("connection")
+        let snap = self.service.snapshot();
+        let view = self.view();
+        let p = theme::palette(ui);
+
+        egui::Panel::left("side")
             .resizable(false)
-            .show(ui, |ui| self.connection_panel(ui, &view));
+            .show_separator_line(false)
+            .exact_size(SIDE_WIDTH)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.side)
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ui, |ui| self.side_panel(ui, &snap, &view));
         egui::Panel::bottom("log")
             .resizable(false)
-            .exact_size(104.0)
+            .show_separator_line(false)
+            .exact_size(if self.settings.log_open { 176.0 } else { 36.0 })
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 10,
+            }))
             .show(ui, |ui| self.log_panel(ui));
-        egui::Panel::right("monitor")
-            .resizable(false)
-            .exact_size(214.0)
-            .show(ui, |ui| self.monitor_panel(ui, &view));
-        egui::CentralPanel::default().show(ui, |ui| self.mapping_panel(ui, &view));
-        self.run_self_test(ui.ctx());
-        // 入力の様子や接続の状態を表示し続けるため、操作が無くても描き直す
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    }
-
-    fn status(&self) -> Option<Status> {
-        self.session.as_ref().map(Session::status)
-    }
-
-    /// 状態の色と一言。
-    fn status_text(&self) -> (Color32, String) {
-        if self.stopping {
-            return (GRAY, "切断しています…".to_string());
-        }
-        match self.status().map(|s| s.phase) {
-            None => (GRAY, "未接続".to_string()),
-            Some(Phase::Starting) => (AMBER, "ドングルを準備しています…".to_string()),
-            Some(Phase::Pairing) => (AMBER, "Switch からの接続を待っています".to_string()),
-            Some(Phase::Connecting) => (AMBER, "Switch へ接続しています…".to_string()),
-            Some(Phase::Handshake) => (AMBER, "Switch とやり取りしています…".to_string()),
-            Some(Phase::Ready { player: Some(n) }) => (GREEN, format!("接続中 (プレイヤー {n})")),
-            Some(Phase::Ready { player: None }) => (GREEN, "接続中".to_string()),
-        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 14,
+                bottom: 6,
+            }))
+            .show(ui, |ui| self.mapping_panel(ui, &snap, &view));
+        self.automate(ui.ctx(), &snap);
     }
 
     /// 今やることの案内。
-    fn guide(&self, view: &View) -> String {
+    fn guide(&self, snap: &Snapshot, view: &View) -> String {
         const CHANGE_GRIP: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。";
-        let Some(status) = self.status() else {
+        let Some(status) = &snap.status else {
             // ドングルの準備ができていなければ、まずそれを知らせる
-            if let Err(problem) = choose_device(&self.devices, self.settings.device) {
+            if let Some(problem) = snap.device_problem() {
                 return problem;
             }
-            return if self.paired {
+            return if snap.paired {
                 "「接続」で、前回ペアリングした Switch へつなぎます。Switch の電源を入れておいてください。"
                     .to_string()
             } else {
                 format!("「接続」を押す前に、{CHANGE_GRIP}")
             };
         };
-        if self.stopping {
+        if snap.stopping {
             return String::new();
         }
         match status.phase {
@@ -584,7 +624,7 @@ impl GuiApp {
                     .to_string()
             }
             Phase::Handshake => String::new(),
-            Phase::Ready { .. } if status.registering => match self.kind() {
+            Phase::Ready { .. } if status.registering => match snap.kind {
                 Kind::Pro => format!(
                     "「持ちかた/順番を変える」の画面では、{} と {} を同時に押し、{} で閉じてください。",
                     key_hint(&view.mapping, "l"),
@@ -603,110 +643,83 @@ impl GuiApp {
         }
     }
 
-    fn connection_panel(&mut self, ui: &mut egui::Ui, view: &View) {
-        let idle = self.session.is_none();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let label = ui.label("コントローラー");
-            let mut kind = self.kind();
-            ui.add_enabled_ui(idle, |ui| {
-                egui::ComboBox::from_id_salt("kind")
-                    .selected_text(kind.device_name())
-                    .show_ui(ui, |ui| {
-                        for k in [Kind::Pro, Kind::JoyConL, Kind::JoyConR] {
-                            ui.selectable_value(&mut kind, k, k.device_name());
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
+    fn side_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot, view: &View) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.brand(ui);
+                self.status_card(ui, snap, view);
+                self.connect_buttons(ui, snap);
+                self.controller_card(ui, snap);
+                self.api_card(ui);
+                self.settings_card(ui);
             });
-            if kind != self.kind() {
-                self.set_kind(kind);
-            }
+    }
 
-            ui.add_space(16.0);
-            let label = ui.label("ドングル");
-            let mut device = self.settings.device;
-            let mut refresh = false;
-            let selected = match device {
-                None => "自動".to_string(),
-                Some(id) => match self.devices.iter().find(|d| d.id == id) {
-                    Some(d) => device_label(d),
-                    None => format!("{:04X}:{:04X} (見つかりません)", id.0, id.1),
-                },
+    fn brand(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            theme::logo(ui.painter(), rect, p);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("Switch BT Controller")
+                        .font(bold(15.0))
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(concat!("バージョン ", env!("CARGO_PKG_VERSION")))
+                        .font(regular(11.0))
+                        .color(p.faint),
+                );
+            });
+        });
+    }
+
+    /// 接続の状態と、今やることの案内。
+    fn status_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, view: &View) {
+        let p = theme::palette(ui);
+        let idle = snap.status.is_none();
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let (color, busy) = match snap.phase() {
+                _ if snap.stopping => (p.faint, false),
+                None => (p.faint, false),
+                Some(Phase::Ready { .. }) => (p.good, false),
+                Some(_) => (p.warn, true),
             };
-            ui.add_enabled_ui(idle, |ui| {
-                egui::ComboBox::from_id_salt("device")
-                    .width(300.0)
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut device, None, "自動");
-                        for d in &self.devices {
-                            ui.selectable_value(&mut device, Some(d.id), device_label(d));
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-                refresh = ui.button("再検索").clicked();
-            });
-            if device != self.settings.device {
-                self.settings.device = device;
-                self.save_settings();
-            }
-            if refresh {
-                self.error = None;
-                self.refresh_devices();
-            }
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let big = egui::vec2(96.0, 30.0);
-            if idle {
-                let connect = egui::Button::new(RichText::new("接続").strong())
-                    .fill(ui.visuals().selection.bg_fill)
-                    .min_size(big);
-                if ui.add(connect).clicked() {
-                    self.connect(Start::Auto);
-                }
-                if self.paired
-                    && ui
-                        .add(egui::Button::new("ペアリングし直す").min_size(egui::vec2(0.0, 30.0)))
-                        .on_hover_text(
-                            "Switch 側の登録が消えたときや、別の Switch につなぐときに使います",
-                        )
-                        .clicked()
-                {
-                    self.connect(Start::Pair);
-                }
+            // つないでいる途中は、丸の周りをゆっくり明滅させる
+            let pulse = if busy {
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+                (ui.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5
             } else {
-                let stop = egui::Button::new("切断").min_size(big);
-                if ui.add_enabled(!self.stopping, stop).clicked() {
-                    self.disconnect();
-                }
-            }
-            ui.add_space(8.0);
-            let (color, text) = self.status_text();
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 6.0, color);
-            ui.label(RichText::new(text).strong().size(17.0));
-        });
-
-        let guide = self.guide(view);
-        if !guide.is_empty() {
-            if idle && choose_device(&self.devices, self.settings.device).is_err() {
-                ui.colored_label(AMBER, guide);
-            } else {
-                ui.label(guide);
-            }
-        }
-        let registering = self
-            .status()
-            .is_some_and(|s| s.registering && matches!(s.phase, Phase::Ready { .. }));
-        if registering && !self.stopping {
+                0.5
+            };
             ui.horizontal(|ui| {
-                ui.label("画面のボタンでも押せます:");
-                match self.kind() {
+                let (rect, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+                theme::status_dot(ui.painter(), rect.center(), color, pulse);
+                ui.label(RichText::new(snap.label()).font(bold(16.0)).color(p.text));
+            });
+            let guide = self.guide(snap, view);
+            if !guide.is_empty() {
+                let color = if idle && snap.device_problem().is_some() {
+                    p.warn
+                } else {
+                    p.weak
+                };
+                ui.label(RichText::new(guide).color(color));
+            }
+            if snap.registering() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("画面のボタンでも押せます")
+                        .small()
+                        .color(p.faint),
+                );
+                ui.horizontal(|ui| match snap.kind {
                     Kind::Pro => {
                         if ui.button("L+R を押す").clicked() {
                             self.tap(&["l", "r"]);
@@ -725,36 +738,265 @@ impl GuiApp {
                             self.tap(&[a]);
                         }
                     }
-                }
-            });
-        }
-        if let Some(e) = &self.error {
-            ui.colored_label(RED, e);
-        }
-        ui.add_space(6.0);
+                });
+            }
+            if let Some(e) = &snap.error {
+                ui.label(RichText::new(e).color(p.bad));
+            }
+        });
     }
 
-    fn mapping_panel(&mut self, ui: &mut egui::Ui, view: &View) {
-        let kind = self.kind();
+    fn connect_buttons(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = theme::palette(ui);
+        let size = vec2(ui.available_width(), 40.0);
+        if snap.status.is_none() {
+            if theme::primary_button(ui, "接続", size).clicked() {
+                self.connect(Start::Auto);
+            }
+            if snap.paired {
+                let again = egui::Button::new(RichText::new("ペアリングし直す").color(p.weak));
+                if ui
+                    .add_sized([size.x, 30.0], again)
+                    .on_hover_text(
+                        "Switch 側の登録が消えたときや、別の Switch につなぐときに使います",
+                    )
+                    .clicked()
+                {
+                    self.connect(Start::Pair);
+                }
+            }
+        } else {
+            let stop = egui::Button::new(RichText::new("切断").font(bold(15.0)).color(p.text))
+                .corner_radius(9.0)
+                .stroke(Stroke::new(1.0, p.line));
+            let clicked = ui
+                .add_enabled_ui(!snap.stopping, |ui| ui.add_sized(size, stop).clicked())
+                .inner;
+            if clicked {
+                self.disconnect();
+            }
+        }
+    }
+
+    /// コントローラーの種類と、使うドングル。
+    fn controller_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = theme::palette(ui);
+        let idle = snap.status.is_none();
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::caption(ui, "コントローラーの種類");
+            let mut kind = snap.kind;
+            ui.add_enabled_ui(idle, |ui| {
+                theme::segmented(
+                    ui,
+                    "kind",
+                    &mut kind,
+                    &[
+                        (Kind::Pro, "Pro"),
+                        (Kind::JoyConL, "Joy-Con L"),
+                        (Kind::JoyConR, "Joy-Con R"),
+                    ],
+                )
+            });
+            if kind != snap.kind {
+                self.set_kind(kind);
+            }
+
+            ui.add_space(4.0);
+            let mut refresh = false;
+            let label = ui
+                .horizontal(|ui| {
+                    let label = theme::caption(ui, "ドングル");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(idle, |ui| {
+                            refresh = ui
+                                .add(egui::Button::new(RichText::new("再検索").small()).small())
+                                .clicked();
+                        });
+                    });
+                    label
+                })
+                .inner;
+            let mut device = snap.device;
+            let selected = match device {
+                None => "自動".to_string(),
+                Some(id) => match snap.devices.iter().find(|d| d.id == id) {
+                    Some(d) => device_label(d),
+                    None => format!("{:04X}:{:04X} (見つかりません)", id.0, id.1),
+                },
+            };
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("device")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut device, None, "自動");
+                        for d in &snap.devices {
+                            ui.selectable_value(&mut device, Some(d.id), device_label(d));
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+            if device != snap.device {
+                self.settings.device = device;
+                self.save_settings();
+                self.service.set_device(device);
+            }
+            if refresh {
+                self.service.refresh_devices();
+            }
+        });
+    }
+
+    /// AI や外部ツールからの操作の受付。
+    fn api_card(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::caption(ui, "AI 連携");
+            let mut on = self.settings.api;
+            if theme::switch_row(ui, &mut on, "AI・外部ツールからの操作を受け付ける").changed() {
+                self.set_api(on);
+            }
+            let small = |text: String, color: Color32| RichText::new(text).small().color(color);
+            if let Some(port) = self.api_port() {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.5, p.good);
+                    ui.label(
+                        RichText::new(format!("http://127.0.0.1:{port}"))
+                            .monospace()
+                            .color(p.text),
+                    );
+                });
+                let activity = self.service.activity();
+                ui.label(match &activity.last {
+                    Some((_, what)) => small(
+                        format!("最後の操作: {what} (計 {} 回)", activity.count),
+                        p.weak,
+                    ),
+                    None => small("まだ操作は届いていません".to_string(), p.faint),
+                });
+                let copied = self
+                    .copied
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                let text = if copied {
+                    "コピーしました"
+                } else {
+                    "MCP の設定をコピー"
+                };
+                let copy = egui::Button::new(RichText::new(text).small());
+                if ui
+                    .add_sized([ui.available_width(), 26.0], copy)
+                    .on_hover_text(
+                        "Claude Desktop などの設定ファイルの mcpServers に貼り付ける内容をコピーします。\n使い方は docs/ai.md にあります。",
+                    )
+                    .clicked()
+                {
+                    let config = mcp_config(port);
+                    if clipboard::copy(&config) {
+                        log::info!(
+                            "MCP の設定をコピーしました。AI アプリの設定 (mcpServers) に貼り付けてください"
+                        );
+                        self.copied = Some(Instant::now());
+                        // 2 秒たったら、ボタンの文字を戻す
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_millis(2100));
+                    } else {
+                        // コピーできなくても、ログから写せるようにする
+                        log::warn!(
+                            "クリップボードにコピーできませんでした。MCP の設定は次のとおりです:\n{config}"
+                        );
+                    }
+                }
+            } else if let Some(e) = &self.api_error {
+                ui.label(small(e.clone(), p.bad));
+            } else {
+                ui.label(small(
+                    "オンにすると、この PC で動く AI (Claude など) やスクリプトから操作できます。"
+                        .to_string(),
+                    p.faint,
+                ));
+            }
+        });
+    }
+
+    fn settings_card(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::caption(ui, "設定");
+            let mut background = self.settings.background_keys;
+            if theme::switch_row(
+                ui,
+                &mut background,
+                "他のウィンドウが前面でもキーボードで操作する",
+            )
+            .on_hover_text(
+                "オフのときは、このウィンドウが前面のときだけキーボードが効きます。ゲームパッドはいつでも効きます。",
+            )
+            .changed()
+            {
+                self.settings.background_keys = background;
+                self.save_settings();
+                self.shared().lock().unwrap().background_keys = background;
+            }
+            ui.add_space(2.0);
+            let mut choice = self.settings.theme;
+            let changed = ui
+                .horizontal(|ui| {
+                    theme::caption(ui, "配色");
+                    theme::segmented(
+                        ui,
+                        "theme",
+                        &mut choice,
+                        &[
+                            (ThemeChoice::Auto, "自動"),
+                            (ThemeChoice::Dark, "ダーク"),
+                            (ThemeChoice::Light, "ライト"),
+                        ],
+                    )
+                })
+                .inner;
+            if changed {
+                self.settings.theme = choice;
+                self.save_settings();
+                ui.ctx().set_theme(choice.preference());
+            }
+        });
+    }
+
+    fn mapping_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot, view: &View) {
+        let p = theme::palette(ui);
+        let kind = snap.kind;
         ui.horizontal(|ui| {
-            ui.heading("キーコンフィグ");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut percent = (view.mapping.deadzone * 100.0).round() as u32;
-                let slider = ui
-                    .add(egui::Slider::new(&mut percent, 0..=50).suffix("%"))
-                    .on_hover_text("ゲームパッドのスティックを少し倒しただけでは反応しない範囲");
-                if slider.changed() {
-                    self.edit_mapping(|m| m.deadzone = percent as f32 / 100.0);
-                }
-                ui.label("スティックの遊び");
-                ui.add_space(12.0);
-                if kind != Kind::Pro && ui.button("横持ち用の既定にする").clicked() {
-                    self.cancel_capture();
-                    self.edit_mapping(|m| *m = Mapping::default_for(kind, true));
-                }
+            ui.label(
+                RichText::new("キーコンフィグ")
+                    .font(bold(18.0))
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            let (pad, dot) = match &view.pad_label {
+                Some(label) => (format!("ゲームパッド: {label}"), p.good),
+                None => ("ゲームパッド: つながっていません".to_string(), p.faint),
+            };
+            // 右のボタンと重なるほど狭いときは、ゲームパッドの札を出さない
+            let buttons = if kind == Kind::Pro { 110.0 } else { 300.0 };
+            if theme::chip_width(ui, &pad) + buttons <= ui.available_width() {
+                theme::chip(ui, &pad, dot);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("既定に戻す").clicked() {
                     self.cancel_capture();
-                    self.edit_mapping(|m| *m = Mapping::default_for(kind, false));
+                    self.service
+                        .edit_mapping(|m| *m = Mapping::default_for(kind, false));
+                }
+                if kind != Kind::Pro && ui.button("横持ち用の既定にする").clicked() {
+                    self.cancel_capture();
+                    self.service
+                        .edit_mapping(|m| *m = Mapping::default_for(kind, true));
                 }
             });
         });
@@ -762,85 +1004,179 @@ impl GuiApp {
             RichText::new(
                 "マスをクリックして、割り当てたいキーやボタンを押します。右クリックで解除、Esc で取り消し。変更はすぐ保存されます。",
             )
-            .small(),
+            .small()
+            .color(p.weak),
         );
-        if let Some(notice) = &self.map_notice {
-            ui.colored_label(AMBER, notice);
+        if let Some(notice) = &snap.map_notice {
+            ui.label(RichText::new(notice).color(p.warn));
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
-        // 左にボタン、右にスティックと十字ボタンの表を並べる。マスの幅は 4 列とも同じにする
-        const LABELS: [f32; 2] = [92.0, 142.0];
-        const GAP: f32 = 20.0;
-        let (left, right) = split_targets(kind);
+        let [left, right] = groups(kind);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let free =
-                    ui.available_width() - LABELS[0] - LABELS[1] - GAP - TABLE_SPACING.x * 6.0;
-                let cell_width = (free / 4.0).floor().clamp(80.0, 150.0);
+                const GAP: f32 = 18.0;
+                let total = ui.available_width();
+                // 幅に余裕があれば、中央にコントローラーの図を置く
+                let spare = total - TABLE_MIN * 2.0 - GAP * 2.0;
+                let pad = if spare >= PAD_VIEW_MIN {
+                    (total * 0.36).clamp(PAD_VIEW_MIN, 380.0).min(spare)
+                } else {
+                    0.0
+                };
+                let gaps = if pad > 0.0 { GAP * 2.0 } else { GAP };
+                let table = ((total - pad - gaps) / 2.0).floor();
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    self.mapping_table(ui, view, "buttons", &left, LABELS[0], cell_width);
-                    ui.add_space(GAP);
-                    self.mapping_table(ui, view, "sticks", &right, LABELS[1], cell_width);
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    let column = Layout::top_down(Align::Min);
+                    ui.allocate_ui_with_layout(vec2(table, 0.0), column, |ui| {
+                        self.binding_table(ui, view, &left, table);
+                    });
+                    if pad > 0.0 {
+                        ui.allocate_ui_with_layout(vec2(pad, 0.0), column, |ui| {
+                            self.pad_column(ui, view, kind, pad);
+                        });
+                    }
+                    ui.allocate_ui_with_layout(vec2(table, 0.0), column, |ui| {
+                        self.binding_table(ui, view, &right, table);
+                    });
                 });
             });
     }
 
-    fn mapping_table(
-        &mut self,
-        ui: &mut egui::Ui,
-        view: &View,
-        id: &str,
-        targets: &[Target],
-        label_width: f32,
-        cell_width: f32,
-    ) {
-        // 幅を決めた左寄せの文字
-        let text = |ui: &mut egui::Ui, text: RichText, size: egui::Vec2| {
-            ui.allocate_ui_with_layout(
-                size,
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_size(size);
-                    ui.label(text);
-                },
-            );
+    /// コントローラーの図と、その下の設定。
+    fn pad_column(&mut self, ui: &mut egui::Ui, view: &View, kind: Kind, width: f32) {
+        let p = theme::palette(ui);
+        ui.set_width(width);
+        // 表の見出しの分だけ下げて、最初の行と上端をそろえる
+        ui.add_space(22.0);
+        let describe = |target: Target| {
+            let names = |class: Class| {
+                let list: Vec<String> = view
+                    .mapping
+                    .sources_of(target)
+                    .into_iter()
+                    .filter(|s| s.class() == class)
+                    .map(|s| source_label(s, view.joy_model))
+                    .collect();
+                if list.is_empty() {
+                    "未設定".to_string()
+                } else {
+                    list.join(" / ")
+                }
+            };
+            format!(
+                "{}\nキーボード: {}\n{}: {}\nクリックして、割り当てたいキーやボタンを押します",
+                target_label(target),
+                names(Class::Keyboard),
+                pad_column_title(view),
+                names(view.pad_class),
+            )
         };
-        egui::Grid::new(id)
-            .num_columns(3)
-            .spacing(TABLE_SPACING)
-            .min_col_width(0.0)
-            .min_row_height(0.0)
+        const MARGIN: i8 = 12;
+        let inner = width - f32::from(MARGIN) * 2.0;
+        egui::Frame::new()
+            .fill(p.side)
+            .corner_radius(12.0)
+            .inner_margin(Margin::same(MARGIN))
             .show(ui, |ui| {
-                for (title, width) in [
-                    ("Switch の操作", label_width),
-                    ("キーボード", cell_width),
-                    (pad_column_title(view), cell_width),
-                ] {
-                    text(
-                        ui,
-                        RichText::new(title).small().weak(),
-                        egui::vec2(width, 16.0),
-                    );
+                ui.set_width(inner);
+                let clicked = PadView {
+                    kind,
+                    state: &view.state,
+                    capturing: self.capture.map(|(target, _)| target),
+                    describe: &describe,
                 }
-                ui.end_row();
-                for &target in targets {
-                    let mut name = RichText::new(target_label(target));
-                    if target_active(&view.state, target) {
-                        name = name.strong().color(GREEN);
+                .show(ui, inner);
+                if let Some(target) = clicked {
+                    if self.capture == Some((target, Capture::Any)) {
+                        self.cancel_capture();
+                    } else {
+                        self.begin_capture(target, Capture::Any);
                     }
-                    text(ui, name, egui::vec2(label_width, CELL_HEIGHT));
-                    self.cell(ui, view, target, true, cell_width);
-                    self.cell(ui, view, target, false, cell_width);
-                    ui.end_row();
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("スティックの遊び").small().color(p.weak));
+                    let mut percent = (view.mapping.deadzone * 100.0).round() as u32;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
+                    let slider = ui
+                        .add(egui::Slider::new(&mut percent, 0..=50).suffix("%"))
+                        .on_hover_text(
+                            "ゲームパッドのスティックを少し倒しただけでは反応しない範囲",
+                        );
+                    if slider.changed() {
+                        self.service
+                            .edit_mapping(|m| m.deadzone = percent as f32 / 100.0);
+                    }
+                });
             });
+        ui.label(
+            RichText::new(
+                "図は、Switch へ送っている入力を表します。図のボタンをクリックしても割り当てできます。",
+            )
+            .small()
+            .color(p.faint),
+        );
+    }
+
+    /// 割り当ての表 (操作の名前、キーボードのマス、ゲームパッドのマス)。
+    fn binding_table(&mut self, ui: &mut egui::Ui, view: &View, groups: &[Group], width: f32) {
+        let p = theme::palette(ui);
+        ui.set_width(width);
+        let cell = ((width - ROW_LABEL - CELL_GAP * 2.0) / 2.0).floor();
+        ui.spacing_mut().item_spacing = vec2(CELL_GAP, 4.0);
+        ui.spacing_mut().button_padding.x = 5.0;
+        ui.horizontal(|ui| {
+            ui.add_space(ROW_LABEL + CELL_GAP);
+            for title in ["キーボード", pad_column_title(view)] {
+                // マスの幅からはみ出しても、表の並びを崩さない
+                let (rect, response) = ui.allocate_exact_size(vec2(cell, 18.0), Sense::hover());
+                response.widget_info(|| WidgetInfo::labeled(Role::Label, true, title));
+                ui.painter().with_clip_rect(rect).text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    title,
+                    regular(11.5),
+                    p.weak,
+                );
+            }
+        });
+        for (i, group) in groups.iter().enumerate() {
+            if !group.title.is_empty() {
+                ui.add_space(6.0);
+                theme::caption(ui, group.title);
+            } else if i > 0 {
+                ui.add_space(10.0);
+            }
+            for row in &group.rows {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ROW_LABEL, ROW_HEIGHT), Sense::hover());
+                    // 今 Switch へ送っている操作は、色を変えて示す
+                    let (font, color) = if target_active(&view.state, row.target) {
+                        (bold(13.0), p.accent)
+                    } else {
+                        (regular(13.0), p.text)
+                    };
+                    ui.painter().text(
+                        rect.left_center() + vec2(2.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        &row.label,
+                        font,
+                        color,
+                    );
+                    self.cell(ui, view, row.target, true, cell);
+                    self.cell(ui, view, row.target, false, cell);
+                });
+            }
+        }
     }
 
     /// 割り当て表の 1 マス。
     fn cell(&mut self, ui: &mut egui::Ui, view: &View, target: Target, keyboard: bool, width: f32) {
+        let p = theme::palette(ui);
         let class = if keyboard {
             Class::Keyboard
         } else {
@@ -852,7 +1188,14 @@ impl GuiApp {
             .into_iter()
             .filter(|s| s.class() == class)
             .collect();
-        let capturing = self.capture == Some((target, keyboard));
+        let capturing = self.capture.is_some_and(|(t, capture)| {
+            t == target
+                && match capture {
+                    Capture::Keyboard => keyboard,
+                    Capture::Pad => !keyboard,
+                    Capture::Any => true,
+                }
+        });
         let pressed = sources.iter().any(|s| view.active.contains(s));
         let text = if capturing {
             if keyboard {
@@ -870,121 +1213,101 @@ impl GuiApp {
                 .collect::<Vec<_>>()
                 .join(" / ")
         };
-        let mut rich = RichText::new(&text);
-        if capturing {
-            rich = rich.strong().color(Color32::BLACK);
+        let rich = if capturing {
+            RichText::new(&text).font(bold(12.5)).color(p.on_accent)
         } else if sources.is_empty() {
-            rich = rich.weak();
-        }
-        let mut button = egui::Button::new(rich).truncate();
+            RichText::new(&text).font(regular(12.5)).color(p.faint)
+        } else {
+            RichText::new(&text).font(regular(12.5)).color(p.text)
+        };
+        let mut button = egui::Button::new(rich).truncate().corner_radius(6.0);
         if capturing {
-            button = button.fill(AMBER);
+            button = button.fill(p.accent);
         } else if pressed {
-            button = button.fill(ui.visuals().selection.bg_fill);
+            button = button
+                .fill(p.accent_soft)
+                .stroke(Stroke::new(1.0, p.accent));
         }
-        let response = ui.add_sized([width, CELL_HEIGHT], button);
+        let response = ui.add_sized([width, ROW_HEIGHT], button);
         let device = if keyboard {
             "キーボード"
         } else {
             "ゲームパッド"
         };
         let label = format!("{} の{device}: {text}", target_label(target));
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.clone()));
         if response.clicked() {
             if capturing {
                 self.cancel_capture();
             } else {
-                self.begin_capture(target, keyboard);
+                self.begin_capture(
+                    target,
+                    if keyboard {
+                        Capture::Keyboard
+                    } else {
+                        Capture::Pad
+                    },
+                );
             }
         }
         if response.secondary_clicked() {
             self.cancel_capture();
-            self.edit_mapping(|m| m.clear(target, class));
+            self.service.edit_mapping(|m| m.clear(target, class));
         }
     }
 
-    fn monitor_panel(&mut self, ui: &mut egui::Ui, view: &View) {
-        let kind = self.kind();
-        ui.add_space(6.0);
-        ui.heading("入力の確認");
-        ui.label(match &view.pad_label {
-            Some(label) => format!("ゲームパッド: {label}"),
-            None => "ゲームパッド: つながっていません".to_string(),
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            for (right, pos) in [(false, view.state.left), (true, view.state.right)] {
-                if has_stick(kind, right) {
-                    ui.vertical(|ui| {
-                        stick_view(ui, pos);
-                        ui.label(
-                            RichText::new(if right {
-                                "R スティック"
-                            } else {
-                                "L スティック"
-                            })
-                            .small(),
-                        );
-                    });
-                    ui.add_space(8.0);
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(RichText::new("押しているボタン").small().weak());
-        let pressed: Vec<String> = mapping::all_targets(kind)
-            .into_iter()
-            .filter(|t| matches!(t, Target::Button(_)) && target_active(&view.state, *t))
-            .map(target_label)
-            .collect();
-        if pressed.is_empty() {
-            ui.label(RichText::new("なし").weak());
-        } else {
-            ui.label(RichText::new(pressed.join("  ")).strong().color(GREEN));
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        let mut background = self.settings.background_keys;
-        if ui
-            .checkbox(
-                &mut background,
-                "他のウィンドウが前面でもキーボードで操作する",
-            )
-            .changed()
-        {
-            self.settings.background_keys = background;
-            self.save_settings();
-            self.shared.lock().unwrap().background_keys = background;
-        }
-        ui.label(
-            RichText::new(
-                "オフのときは、このウィンドウが前面のときだけキーボードが効きます。ゲームパッドはいつでも効きます。",
-            )
-            .small()
-            .weak(),
-        );
-    }
-
+    /// ログ。普段は最後の 1 行だけを出し、クリックで開く。
     fn log_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.label(RichText::new("ログ").small().weak());
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
+        let p = theme::palette(ui);
+        let open = self.settings.log_open;
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, "ログ"));
+        if response.clicked() {
+            self.settings.log_open = !open;
+            self.save_settings();
+        }
+        let lines = self.logs.lock().unwrap();
+        {
+            let painter = ui.painter();
+            if response.hovered() {
+                painter.rect_filled(rect, 6.0, p.field);
+            }
+            theme::chevron(painter, rect.left_center() + vec2(11.0, 0.0), open, p.weak);
+            painter.text(
+                rect.left_center() + vec2(24.0, 0.0),
+                Align2::LEFT_CENTER,
+                "ログ",
+                bold(11.5),
+                p.weak,
+            );
+            if let (false, Some(last)) = (open, lines.back()) {
+                painter.with_clip_rect(rect.shrink2(vec2(6.0, 0.0))).text(
+                    rect.left_center() + vec2(58.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    last,
+                    regular(11.5),
+                    log_color(p, last),
+                );
+            }
+        }
+        if !open {
+            return;
+        }
+        egui::Frame::new()
+            .fill(p.side)
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let lines = self.logs.lock().unwrap();
-                for line in lines.iter() {
-                    let text = RichText::new(line).small();
-                    if line.starts_with("[エラー]") {
-                        ui.label(text.color(RED));
-                    } else if line.starts_with("[警告]") {
-                        ui.label(text.color(AMBER));
-                    } else {
-                        ui.label(text);
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for line in lines.iter() {
+                            ui.label(RichText::new(line).small().color(log_color(p, line)));
+                        }
+                    });
             });
     }
 
@@ -999,16 +1322,27 @@ impl GuiApp {
         };
         self.size_checked = true;
         // タイトルバーとタスクバーの分を引く
-        let max = egui::vec2(monitor.x - 24.0, monitor.y - 100.0);
+        let max = vec2(monitor.x - 24.0, monitor.y - 100.0);
         if inner.width() > max.x || inner.height() > max.y {
-            let size = egui::vec2(inner.width().min(max.x), inner.height().min(max.y));
+            let size = vec2(inner.width().min(max.x), inner.height().min(max.y));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(12.0, 12.0)));
         }
     }
 
+    /// 動作確認用の自動操作 (起動確認、見本の表示、画面の保存)。
+    fn automate(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        if self.self_test.is_some() || self.demo.is_some() || self.shot.is_some() {
+            // 自動で進める間は、操作が無くても描き続ける
+            ctx.request_repaint();
+        }
+        self.run_self_test(ctx, snap);
+        self.run_demo(snap);
+        self.run_shot(ctx);
+    }
+
     /// 起動確認を 1 段ずつ進める。
-    fn run_self_test(&mut self, ctx: &egui::Context) {
+    fn run_self_test(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(test) = &mut self.self_test else {
             return;
         };
@@ -1023,9 +1357,10 @@ impl GuiApp {
             // 画面が何度か描けて、日本語の字形があり、入力スレッドが回っていること
             0 if test.frames >= 20 && elapsed >= Duration::from_millis(800) => {
                 let glyphs = ctx.fonts_mut(|f| {
-                    f.has_glyphs(&egui::FontId::proportional(14.0), "接続割り当て確認")
+                    f.has_glyphs(&regular(14.0), "接続割り当て確認")
+                        && f.has_glyphs(&bold(14.0), "接続割り当て確認")
                 });
-                let ticks = self.shared.lock().unwrap().ticks;
+                let ticks = self.service.shared().lock().unwrap().ticks;
                 log::info!(
                     "self-test: frames={} glyphs={glyphs} input-ticks={ticks}",
                     test.frames
@@ -1036,30 +1371,38 @@ impl GuiApp {
                     fail(test, "入力スレッドが動いていません");
                 } else {
                     test.stage = 1;
-                    self.connect(Start::Auto);
+                    let _ = self.service.connect(Start::Auto);
                 }
             }
             // 偽の接続が「認識された」まで進み、入力が届くこと
             1 => {
-                let ready = self.was_ready;
                 let received = test.received.lock().unwrap().len();
-                if ready && received > 0 {
+                if snap.is_ready() && received > 0 {
                     log::info!("self-test: connected, received={received}");
                     test.stage = 2;
-                    self.disconnect();
-                } else if self.session.is_none() {
-                    let why = self
+                } else if snap.status.is_none() {
+                    let why = snap
                         .error
                         .clone()
-                        .or_else(|| choose_device(&self.devices, self.settings.device).err())
+                        .or_else(|| snap.device_problem())
                         .unwrap_or_default();
                     fail(test, &format!("接続を始められません: {why}"));
                 }
             }
+            // AI・外部ツール向けの受付口から、状態を読めてボタンを押せること
+            2 => match api_round_trip(&self.service, &test.received) {
+                Ok(()) => {
+                    log::info!("self-test: api ok");
+                    test.stage = 3;
+                    self.service.disconnect();
+                }
+                Err(why) => fail(test, &format!("受付口が動きません: {why}")),
+            },
             // 切断して元に戻ること
-            2 if self.session.is_none() => {
+            3 if snap.status.is_none() => {
                 let (poll_max, pad) = {
-                    let sh = self.shared.lock().unwrap();
+                    let shared = self.service.shared();
+                    let sh = shared.lock().unwrap();
                     (sh.poll_max, sh.pad_label.clone())
                 };
                 log::info!(
@@ -1084,35 +1427,104 @@ impl GuiApp {
             }
         }
     }
+
+    /// 見本の表示を 1 段ずつ進める。
+    fn run_demo(&mut self, snap: &Snapshot) {
+        let Some(demo) = &mut self.demo else {
+            return;
+        };
+        demo.frames += 1;
+        match demo.stage {
+            0 if demo.frames >= 10 => {
+                demo.stage = 1;
+                let _ = self.service.connect(Start::Auto);
+            }
+            1 if snap.is_ready() => {
+                demo.stage = 2;
+                demo.done = Some(Instant::now());
+                let kind = snap.kind;
+                self.service.remote(|remote| {
+                    for name in ["a", "zr", "zl", "up", "x"] {
+                        if let Ok(b) = Buttons::lookup(name, kind) {
+                            remote.buttons.insert(b);
+                        }
+                    }
+                    remote.left = (0.6, 0.75);
+                    remote.right = (0.6, 0.75);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// 画面が落ち着いたら保存して閉じる。
+    fn run_shot(&mut self, ctx: &egui::Context) {
+        // 見本の表示と一緒のときは、入力が入ってから少し待つ
+        let settled = self.demo.as_ref().is_none_or(|d| {
+            d.done
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(600))
+        });
+        let Some(shot) = &mut self.shot else {
+            return;
+        };
+        shot.frames += 1;
+        if !shot.asked
+            && settled
+            && shot.frames >= 30
+            && shot.started.elapsed() >= Duration::from_millis(1200)
+        {
+            shot.asked = true;
+            let (slot, wake) = (shot.image.clone(), ctx.clone());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |image| {
+                    *slot.lock().unwrap() = Some(image);
+                    wake.request_repaint();
+                }),
+            ));
+        }
+        let Some(picture) = shot.image.lock().unwrap().take() else {
+            return;
+        };
+        let (width, height) = (picture.width() as u32, picture.height() as u32);
+        let saved = image::RgbaImage::from_raw(width, height, picture.as_raw().to_vec())
+            .ok_or_else(|| "画像の大きさが合いません".to_string())
+            .and_then(|png| png.save(&shot.path).map_err(|e| e.to_string()));
+        match saved {
+            Ok(()) => log::info!("screenshot: {width}x{height} -> {}", shot.path.display()),
+            Err(e) => log::error!("screenshot: 保存できません: {e}"),
+        }
+        log::logger().flush();
+        self.shot = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
 }
 
-/// スティックの位置を丸の中の点で表す。
-fn stick_view(ui: &mut egui::Ui, (x, y): (f32, f32)) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
-    let center = rect.center();
-    let radius = 34.0;
-    let line = ui.visuals().widgets.noninteractive.bg_stroke;
-    let painter = ui.painter();
-    painter.circle_stroke(center, radius, line);
-    painter.line_segment(
-        [
-            center - egui::vec2(radius, 0.0),
-            center + egui::vec2(radius, 0.0),
-        ],
-        line,
-    );
-    painter.line_segment(
-        [
-            center - egui::vec2(0.0, radius),
-            center + egui::vec2(0.0, radius),
-        ],
-        line,
-    );
-    let moved = x != 0.0 || y != 0.0;
-    let color = if moved { GREEN } else { GRAY };
-    // 画面の座標は下が正なので、上下を逆にする
-    let dot = center + egui::vec2(x, -y) * (radius - 6.0);
-    painter.circle_filled(dot, 6.0, color);
+/// 受付口を一時的に開き、状態を読んで A ボタンを押してみる (起動確認用)。
+fn api_round_trip(service: &Arc<Service>, received: &Mutex<Vec<ConsoleMsg>>) -> Result<(), String> {
+    let server = http::Server::start(service.clone(), 0).map_err(|e| e.to_string())?;
+    let call = |method: &str, params: serde_json::Value| {
+        http::call(server.port(), method, &params, Some(Duration::from_secs(5)))
+            .map_err(|e| format!("{method}: {e}"))
+    };
+    let status = call("status", serde_json::json!({}))?;
+    if status["state"] != "ready" {
+        return Err(format!("状態が ready ではありません: {}", status["state"]));
+    }
+    received.lock().unwrap().clear();
+    call(
+        "press",
+        serde_json::json!({ "buttons": ["a"], "duration_ms": 60 }),
+    )?;
+    let pressed = received
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| matches!(m, ConsoleMsg::SetButtons(b) if b.pressed_names().contains(&"a")));
+    if pressed {
+        Ok(())
+    } else {
+        Err("press を呼んでも A ボタンが押されませんでした".to_string())
+    }
 }
 
 impl eframe::App for GuiApp {

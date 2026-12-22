@@ -1,15 +1,20 @@
 //! switch-bt-controller (コマンドライン版)。
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use serde_json::{Map, Value, json};
 
 use switch_bt_controller::engine::{self, Engine, Hints, Start};
 use switch_bt_controller::mapping::{Mapping, Target};
 use switch_bt_controller::msg::Msg;
 use switch_bt_controller::procon::Kind;
-use switch_bt_controller::{console, files, logger, play, usb};
+use switch_bt_controller::service::{self, Service};
+use switch_bt_controller::{api, console, files, http, logger, mcp, mixer, play, session, usb};
 
 const USAGE: &str = "\
 switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con として操作する
@@ -29,6 +34,15 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
   help      この説明を表示する
   ※ map / assign / inputs はドングルが無くても使えます
 
+AI や外部ツールから操作するためのコマンド (詳しくは docs/ai.md):
+  serve     画面無しで起動し、ローカル API (http://127.0.0.1:39715/) からの操作を受け付ける
+            (serve pair でペアリングし直すところから始める)
+  mcp       MCP サーバーとして動く。AI アプリ (Claude Desktop や Claude Code など) の設定に登録して使う
+  send スクリプト    起動中の画面付き版 (「AI・外部ツールからの操作」がオン) か serve に、
+            スクリプトを送って実行する (例: send \"l r; wait 500; a\")。省略すると標準入力から読む
+  call 操作 [引数]   起動中の画面付き版か serve のローカル API を呼び、応答の JSON を表示する
+            (例: call status、call connect wait_ms=30000、call press buttons=a duration_ms=500)
+
 オプション:
   --controller 種類     pro (既定) / joycon-l / joycon-r
   --play                Switch に認識されたら、すぐ操作モード (キーボードとゲームパッドで
@@ -45,11 +59,13 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
   --log PATH            詳細ログの出力先 (既定: exe と同じ場所の switch-bt-controller.log。
                         Joy-Con は switch-bt-controller-joycon-l.log など)
   --no-log              詳細ログをファイルに書かない
+  --port N              ローカル API のポート (既定: 39715)
+  --no-connect          serve: 起動時には接続を始めない (API の connect で始める)
   -v, --verbose         画面にも詳細を表示 (-vv で HCI パケットまで)
 
 接続後は a / b / home / stick l up などのコマンドを入力するか、play で操作モードに入ります (help で一覧)。";
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Cmd {
     Auto,
     Pair,
@@ -59,6 +75,10 @@ enum Cmd {
     Assign,
     Inputs,
     Help,
+    Serve,
+    Mcp,
+    Send,
+    Call,
 }
 
 struct Args {
@@ -69,6 +89,14 @@ struct Args {
     map_file: Option<PathBuf>,
     /// assign コマンドの対象
     targets: Vec<String>,
+    /// send / call コマンドに続けて書いた言葉
+    words: Vec<String>,
+    port: u16,
+    no_connect: bool,
+    /// serve: ペアリングし直すところから始める
+    pair: bool,
+    /// ドングルも Switch も使わず、接続の進み方だけをまねる (動作確認用)
+    fake_engine: bool,
     device: Option<(u16, u16)>,
     fw: Option<PathBuf>,
     fw_config: Option<PathBuf>,
@@ -79,6 +107,10 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
+    parse(std::env::args().skip(1))
+}
+
+fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut a = Args {
         cmd: Cmd::Auto,
         kind: Kind::Pro,
@@ -86,6 +118,11 @@ fn parse_args() -> Result<Args> {
         sideways: false,
         map_file: None,
         targets: Vec::new(),
+        words: Vec::new(),
+        port: api::DEFAULT_PORT,
+        no_connect: false,
+        pair: false,
+        fake_engine: false,
         device: None,
         fw: None,
         fw_config: None,
@@ -94,10 +131,30 @@ fn parse_args() -> Result<Args> {
         no_log: false,
         verbose: 0,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| anyhow!("{name} には値が必要です"));
         match arg.as_str() {
+            // send / call の後ろに並べた言葉は、スクリプトや操作の名前 (connect などもそのまま渡す)
+            other if matches!(a.cmd, Cmd::Send | Cmd::Call) && !other.starts_with("--") => {
+                a.words.push(other.to_string())
+            }
+            "serve" => {
+                // 「pair serve」の順でも、ペアリングし直すところから始める
+                a.pair |= a.cmd == Cmd::Pair;
+                a.cmd = Cmd::Serve;
+            }
+            "pair" if a.cmd == Cmd::Serve => a.pair = true,
+            "mcp" => a.cmd = Cmd::Mcp,
+            "send" => a.cmd = Cmd::Send,
+            "call" => a.cmd = Cmd::Call,
+            "--port" => {
+                let v = value("--port")?;
+                a.port = v
+                    .parse()
+                    .map_err(|_| anyhow!("--port は 1 から 65535 の数値で指定してください: {v}"))?;
+            }
+            "--no-connect" => a.no_connect = true,
+            "--fake-engine" => a.fake_engine = true,
             "pair" => a.cmd = Cmd::Pair,
             "connect" | "reconnect" => a.cmd = Cmd::Connect,
             "list" => a.cmd = Cmd::List,
@@ -246,6 +303,216 @@ fn inputs(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Ctrl+C やウィンドウを閉じる操作で立つ旗を用意する (serve 用)。
+#[cfg(windows)]
+fn quit_flag() -> Arc<AtomicBool> {
+    use std::sync::OnceLock;
+
+    static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        if let Some(flag) = FLAG.get() {
+            flag.store(true, Ordering::SeqCst);
+            // メインスレッドが片付ける時間を待つ (戻るとプロセスが終了させられる場合がある)
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+        1
+    }
+    let flag = FLAG.get_or_init(Arc::default).clone();
+    unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    }
+    flag
+}
+
+#[cfg(not(windows))]
+fn quit_flag() -> Arc<AtomicBool> {
+    Arc::default()
+}
+
+/// serve と mcp で使う、画面無しの `Service` を作る。
+fn headless_service(args: &Args) -> Arc<Service> {
+    let mut config = service::Config::new(files::base_dir(), args.kind);
+    config.device = args.device;
+    config.fw = args.fw.clone();
+    config.fw_config = args.fw_config.clone();
+    config.pairing_file = args.pairing_file.clone();
+    config.local_input = false;
+    if args.fake_engine {
+        Service::new(
+            config,
+            Box::new(|opts, notifier| {
+                session::fake(opts, notifier, Duration::from_millis(300), Arc::default())
+            }),
+            Box::new(|| Ok(service::fake_devices())),
+        )
+    } else {
+        Service::new(
+            config,
+            Box::new(session::real),
+            Box::new(service::real_devices),
+        )
+    }
+}
+
+fn init_log(args: &Args, default_name: PathBuf) {
+    let log_path = (!args.no_log).then(|| args.log_file.clone().unwrap_or(default_name));
+    let level = match args.verbose {
+        0 => log::LevelFilter::Info,
+        1 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    };
+    logger::init(level, log_path.as_deref());
+    log::debug!("switch-bt-controller {}", env!("CARGO_PKG_VERSION"));
+}
+
+/// serve コマンド: 画面無しで、ローカル API からの操作を受け付ける。
+fn serve(args: Args) -> Result<()> {
+    init_log(&args, files::log_path(&files::base_dir(), args.kind));
+    let service = headless_service(&args);
+    engine::raise_timer_resolution();
+    let quit = quit_flag();
+    let input = mixer::spawn(service.shared(), None);
+    let server = http::Server::start(service.clone(), args.port).map_err(|e| {
+        anyhow!(
+            "ローカル API をポート {} で始められません: {e} (画面付き版や別の serve が動いていませんか。--port で変えられます)",
+            args.port
+        )
+    })?;
+    log::info!(
+        "使い方は http://127.0.0.1:{}/help で読めます。終了は Ctrl+C",
+        server.port()
+    );
+    if !args.no_connect {
+        let start = if args.pair { Start::Pair } else { Start::Auto };
+        if let Err(e) = service.connect(start) {
+            log::warn!("{e}");
+            log::info!("準備ができたら、API の connect で接続を始められます");
+        }
+    }
+    while !quit.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(server);
+    service.shutdown();
+    let _ = input.join();
+    log::logger().flush();
+    Ok(())
+}
+
+/// mcp コマンド: 標準入出力で MCP のやり取りをする。標準出力には MCP のメッセージだけを書く。
+fn run_mcp(args: Args) -> Result<()> {
+    let base = files::base_dir();
+    init_log(&args, base.join("switch-bt-controller-mcp.log"));
+    let service = headless_service(&args);
+    engine::raise_timer_resolution();
+    let input = mixer::spawn(service.shared(), None);
+    log::info!(
+        "MCP サーバーを始めました。画面付き版が「AI・外部ツールからの操作」をオンにして起動していれば、そちらを通して操作します"
+    );
+    let backend = Arc::new(mcp::Auto {
+        service: service.clone(),
+        port: args.port,
+    });
+    let server = mcp::Server::new(backend, Box::new(std::io::stdout()));
+    server.run(std::io::stdin().lock());
+    // 入力が閉じられた (AI アプリが終了した)
+    service.shutdown();
+    let _ = input.join();
+    log::logger().flush();
+    Ok(())
+}
+
+const NOT_RUNNING: &str = "画面付き版を起動して「AI・外部ツールからの操作」をオンにするか、別のウィンドウで switch-bt-controller serve を起動してください";
+
+/// call コマンドの引数 (JSON か、名前=値 の並び) を JSON のオブジェクトにする。
+fn call_params(words: &[String]) -> Result<Value> {
+    if let [one] = words
+        && one.trim_start().starts_with('{')
+    {
+        return serde_json::from_str(one)
+            .map_err(|e| anyhow!("引数を JSON として解釈できません: {e}"));
+    }
+    let mut map = Map::new();
+    for word in words {
+        let (name, value) = word
+            .split_once('=')
+            .ok_or_else(|| anyhow!("引数は 名前=値 の形で指定してください: {word}"))?;
+        // 数値や true / false はそのまま、それ以外は文字列として渡す
+        let value = match serde_json::from_str::<Value>(value) {
+            Ok(v) if !v.is_string() => v,
+            _ => Value::String(value.to_string()),
+        };
+        map.insert(name.to_string(), value);
+    }
+    Ok(Value::Object(map))
+}
+
+/// call コマンド: 起動中の画面付き版か serve のローカル API を呼ぶ。
+fn call(args: &Args) -> Result<()> {
+    let Some((method, rest)) = args.words.split_first() else {
+        bail!(
+            "使い方: call 操作 [名前=値 ...]\n操作: {}",
+            api::METHODS
+                .iter()
+                .map(|(name, what)| format!("{name} ({what})"))
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    };
+    let params = call_params(rest)?;
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+    match http::call(args.port, method, &params, None) {
+        Ok(value) => {
+            println!("{}", pretty(&value));
+            Ok(())
+        }
+        Err(http::CallError::Api(e)) => {
+            println!(
+                "{}",
+                pretty(&json!({ "ok": false, "error": { "code": e.code, "message": e.message } }))
+            );
+            std::process::exit(1);
+        }
+        Err(http::CallError::Unreachable(e)) => bail!("{e}\n{NOT_RUNNING}"),
+        Err(e) => bail!("{e}"),
+    }
+}
+
+/// send コマンド: 起動中の画面付き版か serve にスクリプトを送って、終わるまで待つ。
+fn send(args: &Args) -> Result<()> {
+    let script = if args.words.is_empty() {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| anyhow!("標準入力からスクリプトを読めません: {e}"))?;
+        text.trim_start_matches('\u{feff}').to_string()
+    } else {
+        args.words.join(" ")
+    };
+    if script.trim().is_empty() {
+        bail!("使い方: send スクリプト (例: send \"l r; wait 500; a\")");
+    }
+    match http::call(args.port, "run", &json!({ "script": script }), None) {
+        Ok(value) => {
+            println!(
+                "{} ({} ミリ秒)",
+                value["message"].as_str().unwrap_or("実行しました"),
+                value["duration_ms"].as_u64().unwrap_or(0)
+            );
+            Ok(())
+        }
+        Err(http::CallError::Unreachable(e)) => bail!("{e}\n{NOT_RUNNING}"),
+        Err(e) => bail!("{e}"),
+    }
+}
+
 fn run(args: Args) -> Result<()> {
     let kind = args.kind;
     let base = files::base_dir();
@@ -325,6 +592,10 @@ fn main() {
         Cmd::Map => show_map(&args),
         Cmd::Assign => assign(&args),
         Cmd::Inputs => inputs(&args),
+        Cmd::Serve => serve(args),
+        Cmd::Mcp => run_mcp(args),
+        Cmd::Send => send(&args),
+        Cmd::Call => call(&args),
         _ => run(args),
     };
     if let Err(e) = result {
@@ -335,5 +606,46 @@ fn main() {
         }
         log::logger().flush();
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Args {
+        parse(line.split_whitespace().map(str::to_string)).unwrap_or_else(|e| panic!("{line}: {e}"))
+    }
+
+    #[test]
+    fn serve_can_start_from_pairing() {
+        let a = args("serve");
+        assert_eq!((a.cmd, a.pair, a.no_connect), (Cmd::Serve, false, false));
+        assert_eq!(a.port, api::DEFAULT_PORT);
+        // どちらの順で書いても、画面無しでペアリングし直すところから始める
+        for line in ["serve pair", "pair serve"] {
+            let a = args(line);
+            assert_eq!((a.cmd, a.pair), (Cmd::Serve, true), "{line}");
+        }
+        let a = args("serve --no-connect --port 40000 --controller joycon-l");
+        assert_eq!((a.cmd, a.no_connect, a.port), (Cmd::Serve, true, 40000));
+        assert_eq!(a.kind, Kind::JoyConL);
+        // serve を付けなければ、これまでどおりのペアリング
+        let a = args("pair");
+        assert_eq!((a.cmd, a.pair), (Cmd::Pair, false));
+    }
+
+    #[test]
+    fn words_after_send_and_call_are_passed_through() {
+        // connect や pair といった言葉も、コマンドではなく中身として渡す
+        let a = args("call connect mode=pair wait_ms=30000 --port 40001");
+        assert_eq!(a.cmd, Cmd::Call);
+        assert_eq!(a.words, ["connect", "mode=pair", "wait_ms=30000"]);
+        assert_eq!(a.port, 40001);
+        let a = args("send l r; wait 500; a");
+        assert_eq!(a.cmd, Cmd::Send);
+        assert_eq!(a.words.join(" "), "l r; wait 500; a");
+        assert!(parse(["--port".to_string()].into_iter()).is_err());
+        assert!(parse(["--nonsense".to_string()].into_iter()).is_err());
     }
 }

@@ -28,6 +28,9 @@ jobs:
           if ($env:TAG -notmatch '^v[0-9A-Za-z.\-]+$') { throw "タグ名が不正です: $env:TAG" }
 
       - name: Test
+        env:
+          # クリップボードを書き換えるテストも実行する (開発中の PC では省略される)
+          SBC_TEST_CLIPBOARD: "1"
         run: cargo test
 
       - name: Package

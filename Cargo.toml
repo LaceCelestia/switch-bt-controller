@@ -1,6 +1,6 @@
 [package]
 name = "switch-bt-controller"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Windows から Nintendo Switch を Bluetooth の Pro Controller / Joy-Con として操作するツール"
 rust-version = "1.95"
@@ -9,7 +9,7 @@ default-run = "switch-bt-controller"
 [features]
 default = ["gui"]
 # 画面付き版 (switch-bt-controller-gui)。コマンドライン版だけなら --no-default-features で外せる
-gui = ["dep:eframe", "dep:egui_system_font_provider"]
+gui = ["dep:eframe", "dep:egui_system_font_provider", "dep:wgpu", "dep:image"]
 
 [[bin]]
 name = "switch-bt-controller"
@@ -24,13 +24,41 @@ required-features = ["gui"]
 anyhow = "1.0.105"
 log = { version = "0.4", features = ["std"] }
 nusb = "0.2.9"
+# ローカル API と MCP サーバーのやり取り (JSON)
+serde_json = { version = "1.0", features = ["preserve_order"] }
+egui_system_font_provider = { version = "0.38", optional = true }
+# 動作確認用の画面の保存 (--screenshot)。eframe が元々使っているので、増えるのは PNG の書き出しだけ
+image = { version = "0.25.10", optional = true, default-features = false, features = ["png"] }
+
+# 画面の描画に使う GPU の API は、OS ごとに必要なものだけを組み込む。
+# Windows は Direct3D 12 だけ (Vulkan と OpenGL を外すと exe が小さくなり、起動も速い)。
+# 文字は Windows のフォントを使うので、egui 内蔵のフォントも Windows では組み込まない。
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", optional = true, default-features = false, features = [
+    "accesskit",
+    "wgpu_no_default_features",
+] }
+wgpu = { version = "30.0", optional = true, default-features = false, features = [
+    "std",
+    "parking_lot",
+    "dx12",
+    "wgsl",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.38", optional = true, default-features = false, features = [
     "accesskit",
     "default_fonts",
-    "wgpu",
+    "wgpu_no_default_features",
     "x11",
 ] }
-egui_system_font_provider = { version = "0.38", optional = true }
+wgpu = { version = "30.0", optional = true, default-features = false, features = [
+    "std",
+    "parking_lot",
+    "vulkan",
+    "gles",
+    "wgsl",
+] }
 
 [dev-dependencies]
 egui_kittest = "0.38"
@@ -38,5 +66,6 @@ egui_kittest = "0.38"
 [profile.release]
 opt-level = 2
 lto = true
+codegen-units = 1
 strip = true
 panic = "abort"

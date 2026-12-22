@@ -79,13 +79,53 @@ pub struct Status {
 
 #[cfg(windows)]
 pub fn raise_timer_resolution() {
+    use std::ffi::c_void;
+
     // 既定のタイマー精度 (約 15.6ms) では 15ms 周期のレポートが揃わないので 1ms に上げる
     #[link(name = "winmm")]
     unsafe extern "system" {
         fn timeBeginPeriod(period: u32) -> u32;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessInformation(
+            process: *mut c_void,
+            class: u32,
+            information: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+    /// PROCESS_POWER_THROTTLING_STATE
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const CURRENT_VERSION: u32 = 1;
+    const EXECUTION_SPEED: u32 = 0x1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
     unsafe {
         timeBeginPeriod(1);
+        // Windows 11 は、ウィンドウが最小化されたり他のウィンドウに隠れたりしたプログラムの
+        // タイマー精度の指定を無視し、省電力向けに処理を遅くすることがある。
+        // ゲームの画面を前に出して遊ぶ間もレポートの間隔が乱れないよう、どちらも対象から外してもらう。
+        // (Windows 10 にはこの指定が無く、失敗するだけで害は無い)
+        for mask in [IGNORE_TIMER_RESOLUTION, EXECUTION_SPEED] {
+            let state = PowerThrottling {
+                version: CURRENT_VERSION,
+                control_mask: mask,
+                state_mask: 0,
+            };
+            SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                (&raw const state).cast(),
+                size_of::<PowerThrottling>() as u32,
+            );
+        }
     }
 }
 
@@ -112,10 +152,13 @@ pub struct Engine {
     attempts: u32,
     ready_announced: bool,
     hints: Hints,
-    /// 状態の変化を書き込む先 (画面付き版)
-    status: Option<Arc<Mutex<Status>>>,
+    /// 状態の変化を書き込む先と、書き込んだことを知らせる関数 (画面付き版と API)
+    status: Option<StatusSink>,
     last_status: Status,
 }
+
+/// 状態を書き込む先と、書き込んだことを知らせる関数。
+type StatusSink = (Arc<Mutex<Status>>, Box<dyn Fn() + Send>);
 
 const PAIR_GUIDE: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…";
 
@@ -176,9 +219,9 @@ impl Engine {
         })
     }
 
-    /// 状態が変わるたびに書き込む先を設定する。
-    pub fn set_status_sink(&mut self, sink: Arc<Mutex<Status>>) {
-        self.status = Some(sink);
+    /// 状態が変わるたびに書き込む先と、そのとき呼ぶ関数を設定する。
+    pub fn set_status_sink(&mut self, sink: Arc<Mutex<Status>>, changed: Box<dyn Fn() + Send>) {
+        self.status = Some((sink, changed));
     }
 
     /// ドングルをリセットして止める。
@@ -207,11 +250,14 @@ impl Engine {
     }
 
     fn publish_status(&mut self) {
-        let Some(sink) = &self.status else { return };
+        let Some((sink, changed)) = &self.status else {
+            return;
+        };
         let now = self.status();
         if now != self.last_status {
             *sink.lock().unwrap() = now.clone();
             self.last_status = now;
+            changed();
         }
     }
 
@@ -266,7 +312,8 @@ impl Engine {
                 self.pairing = Some(p);
             }
             HostEvent::HidOpen { .. } => {
-                self.procon = ProCon::new(self.kind, self.host.info.addr.to_be_bytes());
+                // つながる途中で押されていたボタンやスティックは、そのまま引き継ぐ
+                self.reset_procon();
                 self.next_report = now;
                 log::info!("HID チャンネルが開きました。Switch の応答を待っています…");
             }
@@ -342,17 +389,7 @@ impl Engine {
                 );
                 self.ready_announced = false;
                 console::READY.store(false, Ordering::Relaxed);
-                let (buttons, l, r) = (
-                    self.procon.buttons,
-                    self.procon.left_stick,
-                    self.procon.right_stick,
-                );
-                self.procon = ProCon::new(self.kind, self.host.info.addr.to_be_bytes());
-                (
-                    self.procon.buttons,
-                    self.procon.left_stick,
-                    self.procon.right_stick,
-                ) = (buttons, l, r);
+                self.reset_procon();
                 if self.pairing.is_some() {
                     // 一度ペアリングできていれば、以後はこちらから再接続する
                     self.mode = Mode::Connect;
@@ -364,6 +401,21 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Switch とのやり取りの状態を最初からにする。押しているボタンとスティックの位置は残す。
+    fn reset_procon(&mut self) {
+        let (buttons, l, r) = (
+            self.procon.buttons,
+            self.procon.left_stick,
+            self.procon.right_stick,
+        );
+        self.procon = ProCon::new(self.kind, self.host.info.addr.to_be_bytes());
+        (
+            self.procon.buttons,
+            self.procon.left_stick,
+            self.procon.right_stick,
+        ) = (buttons, l, r);
     }
 
     fn on_console(&mut self, m: ConsoleMsg) -> bool {

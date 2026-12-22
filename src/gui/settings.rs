@@ -2,8 +2,45 @@
 
 use std::path::Path;
 
+use eframe::egui::ThemePreference;
+
+use switch_bt_controller::api;
 use switch_bt_controller::procon::Kind;
 use switch_bt_controller::usb;
+
+/// 画面の配色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    /// Windows の設定 (アプリのモード) に合わせる
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+impl ThemeChoice {
+    fn slug(self) -> &'static str {
+        match self {
+            ThemeChoice::Auto => "auto",
+            ThemeChoice::Dark => "dark",
+            ThemeChoice::Light => "light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ThemeChoice> {
+        [ThemeChoice::Auto, ThemeChoice::Dark, ThemeChoice::Light]
+            .into_iter()
+            .find(|t| t.slug() == s)
+    }
+
+    pub fn preference(self) -> ThemePreference {
+        match self {
+            ThemeChoice::Auto => ThemePreference::System,
+            ThemeChoice::Dark => ThemePreference::Dark,
+            ThemeChoice::Light => ThemePreference::Light,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -12,6 +49,13 @@ pub struct Settings {
     pub device: Option<(u16, u16)>,
     /// 他のウィンドウが前面でもキーボードを使う
     pub background_keys: bool,
+    /// AI や外部ツールからの操作を受け付ける (この PC の中からだけ)
+    pub api: bool,
+    /// その受付に使うポート番号
+    pub api_port: u16,
+    pub theme: ThemeChoice,
+    /// ログの欄を開いておく
+    pub log_open: bool,
 }
 
 impl Default for Settings {
@@ -20,6 +64,10 @@ impl Default for Settings {
             kind: Kind::Pro,
             device: None,
             background_keys: false,
+            api: false,
+            api_port: api::DEFAULT_PORT,
+            theme: ThemeChoice::Auto,
+            log_open: false,
         }
     }
 }
@@ -36,6 +84,10 @@ impl Settings {
                 "controller" => s.kind = Kind::parse(value).unwrap_or(s.kind),
                 "device" => s.device = usb::parse_vid_pid(value),
                 "background-keys" => s.background_keys = value == "1",
+                "api" => s.api = value == "1",
+                "api-port" => s.api_port = value.parse().unwrap_or(s.api_port),
+                "theme" => s.theme = ThemeChoice::parse(value).unwrap_or(s.theme),
+                "log" => s.log_open = value == "1",
                 _ => {}
             }
         }
@@ -44,13 +96,17 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "controller = {}\ndevice = {}\nbackground-keys = {}\n",
+            "controller = {}\ndevice = {}\nbackground-keys = {}\napi = {}\napi-port = {}\ntheme = {}\nlog = {}\n",
             self.kind.slug(),
             match self.device {
                 Some((v, p)) => format!("{v:04X}:{p:04X}"),
                 None => "auto".to_string(),
             },
-            self.background_keys as u8
+            self.background_keys as u8,
+            self.api as u8,
+            self.api_port,
+            self.theme.slug(),
+            self.log_open as u8,
         )
     }
 
@@ -75,22 +131,39 @@ mod tests {
     #[test]
     fn round_trip() {
         assert_eq!(Settings::parse(""), Settings::default());
+        // 受付は、頼まれるまで開かない
+        assert!(!Settings::default().api);
         for s in [
             Settings::default(),
             Settings {
                 kind: Kind::JoyConL,
                 device: Some((0x2357, 0x0604)),
                 background_keys: true,
+                api: true,
+                api_port: 40000,
+                theme: ThemeChoice::Light,
+                log_open: true,
             },
         ] {
             assert_eq!(Settings::parse(&s.to_text()), s, "{}", s.to_text());
         }
         // 壊れた行は無視する
-        let s = Settings::parse("controller = wii\ndevice = hoge\nxxx\nbackground-keys = 1\n");
+        let s = Settings::parse(
+            "controller = wii\ndevice = hoge\nxxx\nbackground-keys = 1\napi-port = x\ntheme = pink\n",
+        );
         assert_eq!(
             s,
             Settings {
                 background_keys: true,
+                ..Settings::default()
+            }
+        );
+        // 前の版 (0.4) の設定ファイルもそのまま読める
+        let old = Settings::parse("controller = joycon-r\ndevice = auto\nbackground-keys = 0\n");
+        assert_eq!(
+            old,
+            Settings {
+                kind: Kind::JoyConR,
                 ..Settings::default()
             }
         );

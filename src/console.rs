@@ -14,6 +14,10 @@ use crate::procon::{Buttons, Kind, LEFT_CAL, RIGHT_CAL};
 /// タップ時にボタンを押している時間と、離した後の待ち時間 (ミリ秒)
 pub const TAP_MS: u64 = 100;
 const MAX_DEPTH: usize = 8;
+/// 1 回に解釈できる動作の数の上限 (repeat の回数の書き間違いでメモリを使い切らないため)
+const MAX_ACTIONS: usize = 1_000_000;
+/// API から受け取るスクリプトの長さの上限 (バイト)
+pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 
 /// Switch にコントローラーとして認識済みか (メインループが更新する)
 pub static READY: AtomicBool = AtomicBool::new(false);
@@ -134,10 +138,102 @@ fn parse_buttons(toks: &[&str], kind: Kind) -> Result<Buttons, String> {
 
 /// 1 行を解釈して動作の列にする。
 pub fn parse_line(line: &str, kind: Kind) -> Result<Vec<Action>, String> {
-    parse_depth(line, 0, kind)
+    parse_depth(line, 0, kind, true)
 }
 
-fn parse_depth(line: &str, depth: usize, kind: Kind) -> Result<Vec<Action>, String> {
+/// API (AI や外部ツール) から受け取ったスクリプトを解釈する。複数行でもよい。
+/// ボタン・スティック・待ち時間だけを受け付け、ファイルを読む run と、
+/// コンソールで人が使うためのコマンド (play / assign / status など) は断る。
+pub fn parse_script(text: &str, kind: Kind) -> Result<Vec<Action>, String> {
+    if text.len() > MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "スクリプトが長すぎます (上限 {} KB)",
+            MAX_SCRIPT_BYTES / 1024
+        ));
+    }
+    let many = text.lines().count() > 1;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let actions = parse_depth(line, 0, kind, false)
+            .and_then(|actions| match actions.iter().find_map(console_only) {
+                Some(name) => Err(format!(
+                    "{name} はスクリプトでは使えません (使えるのはボタン、hold、release、stick、wait、waitready、repeat)"
+                )),
+                None => Ok(actions),
+            })
+            .map_err(|e| {
+                if many {
+                    format!("{} 行目: {e}", i + 1)
+                } else {
+                    e
+                }
+            })?;
+        out.extend(actions);
+        if out.len() > MAX_ACTIONS {
+            return Err("スクリプトの動作が多すぎます".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// コンソールで人が使うための動作なら、そのコマンドの名前。
+fn console_only(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::Press(_)
+        | Action::Release(_)
+        | Action::ReleaseAll
+        | Action::Stick { .. }
+        | Action::Wait(_)
+        | Action::WaitReady => None,
+        Action::Status => Some("status"),
+        Action::Play => Some("play"),
+        Action::ShowMap => Some("map"),
+        Action::Inputs => Some("inputs"),
+        Action::Assign(_) => Some("assign"),
+        Action::Help => Some("help"),
+        Action::Quit => Some("quit"),
+    }
+}
+
+/// 動作の列に含まれる待ち時間の合計 (ミリ秒)。waitready で待つ時間は含まない。
+pub fn total_wait_ms(actions: &[Action]) -> u64 {
+    actions
+        .iter()
+        .map(|a| match a {
+            Action::Wait(ms) => *ms,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// スクリプトの書き方 (API の説明に使う)。
+pub fn script_help(kind: Kind) -> String {
+    let stick = match kind {
+        Kind::Pro => "stick <l|r>",
+        _ => "stick",
+    };
+    format!(
+        "\
+スクリプトの書き方 ({name})。; か改行で区切って順に実行します。
+  {buttons}
+      ボタンを 100 ミリ秒押して離し、100 ミリ秒待つ。複数並べると同時押し (例: {example})
+      末尾に時間を付けるとその間押し続ける (例: {first} 2000ms)
+  hold <ボタン...>        押しっぱなしにする (release まで続く)
+  release [ボタン...]     離す (省略時は全ボタンを離しスティックも中心へ)
+  {stick} <up|down|left|right|center> [時間ms]
+  {stick} <X> <Y> [時間ms]   X, Y は -100..100 (右・上が正)。時間を付けるとその後に中心へ戻す
+  wait <ミリ秒>
+  waitready               Switch に認識されるまで待つ
+  repeat <回数> <コマンド>  行の残りを繰り返す
+  # 以降はコメント",
+        name = kind.device_name(),
+        buttons = Buttons::names(kind).join(" / "),
+        example = kind.register_buttons(),
+        first = Buttons::names(kind)[0],
+    )
+}
+
+fn parse_depth(line: &str, depth: usize, kind: Kind, files: bool) -> Result<Vec<Action>, String> {
     // Windows PowerShell のパイプや、メモ帳の「BOM 付き UTF-8」は先頭に U+FEFF を付ける
     let line = line.trim_start_matches('\u{feff}');
     let mut rest = line.split('#').next().unwrap_or("");
@@ -159,7 +255,10 @@ fn parse_depth(line: &str, depth: usize, kind: Kind) -> Result<Vec<Action>, Stri
             if depth >= MAX_DEPTH {
                 return Err("repeat / run の入れ子が深すぎます".into());
             }
-            let actions = parse_depth(body, depth + 1, kind)?;
+            let actions = parse_depth(body, depth + 1, kind, files)?;
+            if actions.len().saturating_mul(n) > MAX_ACTIONS {
+                return Err("repeat の回数が多すぎます".into());
+            }
             for _ in 0..n {
                 out.extend(actions.iter().cloned());
             }
@@ -169,12 +268,17 @@ fn parse_depth(line: &str, depth: usize, kind: Kind) -> Result<Vec<Action>, Stri
         rest = tail;
         let toks: Vec<&str> = part.split_whitespace().collect();
         if !toks.is_empty() {
-            out.extend(parse_command(&toks, depth, kind)?);
+            out.extend(parse_command(&toks, depth, kind, files)?);
         }
     }
 }
 
-fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>, String> {
+fn parse_command(
+    toks: &[&str],
+    depth: usize,
+    kind: Kind,
+    files: bool,
+) -> Result<Vec<Action>, String> {
     let cmd = toks[0].to_ascii_lowercase();
     let args = &toks[1..];
     match cmd.as_str() {
@@ -275,6 +379,7 @@ fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>,
             }
             Ok(v)
         }
+        "run" if !files => Err("run (ファイルの実行) はスクリプトでは使えません".into()),
         "run" => {
             let path = args.first().ok_or("使い方: run <ファイル>")?;
             if depth >= MAX_DEPTH {
@@ -288,7 +393,7 @@ fn parse_command(toks: &[&str], depth: usize, kind: Kind) -> Result<Vec<Action>,
             let mut out = Vec::new();
             for (i, l) in text.lines().enumerate() {
                 out.extend(
-                    parse_depth(l, depth + 1, kind)
+                    parse_depth(l, depth + 1, kind, files)
                         .map_err(|e| format!("{path}:{}: {e}", i + 1))?,
                 );
             }
@@ -526,6 +631,43 @@ mod tests {
         );
         assert_eq!(run(&utf16).unwrap(), vec![Action::Wait(9)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scripts_from_the_api() {
+        let kind = Kind::Pro;
+        let v = parse_script("l r\n# コメント\nwait 50; stick l up 200ms\n", kind).unwrap();
+        assert_eq!(v.len(), 4 + 1 + 3);
+        assert_eq!(total_wait_ms(&v), 100 + 100 + 50 + 200);
+        assert_eq!(
+            parse_script("waitready; hold a; release", kind).unwrap(),
+            vec![
+                Action::WaitReady,
+                Action::Press(btn("a")),
+                Action::ReleaseAll
+            ]
+        );
+        assert_eq!(parse_script("", kind).unwrap(), vec![]);
+        // 人がコンソールで使うためのコマンドと、ファイルを読む run は受け付けない
+        for cmd in [
+            "play", "assign a", "inputs", "map", "status", "help", "quit",
+        ] {
+            let e = parse_script(cmd, kind).unwrap_err();
+            assert!(e.contains("スクリプトでは使えません"), "{cmd}: {e}");
+        }
+        let e = parse_script("a; run C:\\secret.txt", kind).unwrap_err();
+        assert!(e.contains("run"), "{e}");
+        let e = parse_script("repeat 2 run x.txt", kind).unwrap_err();
+        assert!(e.contains("run"), "{e}");
+        // 何行目が悪いかを伝える
+        let e = parse_script("a\nfoo\n", kind).unwrap_err();
+        assert!(e.starts_with("2 行目: "), "{e}");
+        assert!(!parse_script("foo", kind).unwrap_err().contains("行目"));
+        // 大きすぎる繰り返しや長すぎるスクリプトは断る
+        assert!(parse_script("repeat 100000000 a", kind).is_err());
+        assert!(parse_line("repeat 100000000 a", kind).is_err());
+        assert!(parse_script(&"a;".repeat(MAX_SCRIPT_BYTES), kind).is_err());
+        assert!(script_help(kind).contains("zl") && script_help(Kind::JoyConL).contains("sl"));
     }
 
     #[test]

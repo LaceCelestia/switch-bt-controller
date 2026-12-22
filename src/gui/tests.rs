@@ -8,14 +8,16 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 
+use switch_bt_controller::http::{self, CallError};
 use switch_bt_controller::logger::LogLines;
 use switch_bt_controller::mapping::{Inputs, JoySnapshot, Mapping};
+use switch_bt_controller::mixer::{self, Capture, Scan, Shared, Worker};
 use switch_bt_controller::msg::ConsoleMsg;
 use switch_bt_controller::procon::{Buttons, Kind};
+use switch_bt_controller::service::{DeviceEntry, choose_device};
+use switch_bt_controller::session;
 
-use crate::app::{DeviceEntry, GuiApp, choose_device};
-use crate::session;
-use crate::worker::{self, Scan, Shared, Worker};
+use crate::app::{GuiApp, RepaintBell};
 
 fn dongle(usable: bool) -> DeviceEntry {
     DeviceEntry {
@@ -59,9 +61,15 @@ impl Fixture {
         GuiApp::new(
             self.dir.clone(),
             LogLines::default(),
-            Box::new(move |opts| session::fake(opts, Duration::ZERO, received.clone())),
+            Box::new(move |opts, notifier| {
+                session::fake(opts, notifier, Duration::ZERO, received.clone())
+            }),
             Box::new(move || Ok(devices.lock().unwrap().clone())),
         )
+    }
+
+    fn settings(&self) -> String {
+        std::fs::read_to_string(self.dir.join("gui-settings.txt")).unwrap_or_default()
     }
 
     /// 偽の接続に届いたボタンの状態を、読みやすい文字列で取り出す。
@@ -86,7 +94,7 @@ impl Drop for Fixture {
 
 fn harness(app: GuiApp) -> Harness<'static, GuiApp> {
     let mut harness = Harness::builder()
-        .with_size(egui::vec2(1000.0, 680.0))
+        .with_size(egui::vec2(1240.0, 760.0))
         .allow_missing_glyphs()
         .with_context_setup(crate::setup_style)
         .build_ui_state(|ui, app: &mut GuiApp| app.ui(ui), app);
@@ -148,7 +156,7 @@ fn connect_press_buttons_and_disconnect() {
     let app = fx.app(vec![internal(), dongle(true)]);
     let shared = app.shared();
     // 入力スレッドは本物を動かす (キーもゲームパッドも押されていない状態を読み続ける)
-    let input = worker::spawn(shared.clone(), None);
+    let input = mixer::spawn(shared.clone(), None);
     let mut h = harness(app);
     h.get_by_label("未接続");
     assert!(h.query_by_label("切断").is_none());
@@ -277,7 +285,7 @@ fn assign_clear_and_reset_by_clicking_cells() {
     // マスをクリックすると入力待ちになり、次に押したキーが割り当たる
     click(&mut h, "A のキーボード: L");
     h.get_by_label("A のキーボード: キーを押す…");
-    assert_eq!(shared.lock().unwrap().capture, Some(true));
+    assert_eq!(shared.lock().unwrap().capture, Some(Capture::Keyboard));
     feed(&shared, &mut worker, &[]);
     feed(&shared, &mut worker, &[0x51]);
     h.run_steps(2);
@@ -405,8 +413,7 @@ fn each_controller_has_its_own_mapping_and_settings_are_remembered() {
     let fx = Fixture::new("kinds");
     let mut h = harness(fx.app(vec![dongle(true)]));
     h.get_by_label("ZR のキーボード: Space");
-    h.state_mut().set_kind(Kind::JoyConL);
-    h.run_steps(2);
+    click(&mut h, "Joy-Con L");
     assert!(h.query_by_label("ZR のキーボード: Space").is_none());
     h.get_by_label("SL のキーボード: 1");
     click(&mut h, "横持ち用の既定にする");
@@ -419,6 +426,34 @@ fn each_controller_has_its_own_mapping_and_settings_are_remembered() {
 
     click(&mut h, "他のウィンドウが前面でもキーボードで操作する");
     assert!(h.state().shared().lock().unwrap().background_keys);
+    // 配色とログの開閉も覚えている
+    click(&mut h, "ライト");
+    assert_eq!(h.ctx.theme(), egui::Theme::Light);
+    click(&mut h, "ログ");
+    for line in [
+        "controller = joycon-l",
+        "background-keys = 1",
+        "theme = light",
+        "log = 1",
+    ] {
+        assert!(
+            fx.settings().lines().any(|l| l == line),
+            "{}",
+            fx.settings()
+        );
+    }
+    // 接続している間は、コントローラーの種類を変えられない
+    click(&mut h, "接続");
+    wait_for(&mut h, "認識される", |h| {
+        h.query_by_label("接続中 (プレイヤー 1)").is_some()
+    });
+    click(&mut h, "Pro");
+    assert!(h.query_by_label("ZR のキーボード: Space").is_none());
+    assert_eq!(
+        h.state().shared().lock().unwrap().mapping.kind(),
+        Kind::JoyConL
+    );
+    h.state_mut().shutdown();
 
     // 起動し直すと、コントローラーの種類・割り当て・設定が元のまま
     let again = fx.app(vec![dongle(true)]);
@@ -481,18 +516,168 @@ fn japanese_text_can_be_shown() {
     let fx = Fixture::new("font");
     let mut h = harness(fx.app(vec![dongle(true)]));
     h.run_steps(3);
-    let ok = h.ctx.fonts_mut(|f| {
-        f.has_glyphs(
-            &egui::FontId::proportional(14.0),
-            "接続切断未設定割り当て確認十字押込遊び他前面",
-        )
-    });
-    assert!(ok);
-    // DualSense のボタンの記号と矢印も、同じフォントで出せる
-    for symbol in ["□", "×", "○", "△", "↑", "↓", "←", "→", "＋", "－"] {
-        let ok = h
-            .ctx
-            .fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(14.0), symbol));
-        assert!(ok, "{symbol} を表示できません");
+    // 普通の太さと太字の両方で、画面の文字と、DualSense のボタンの記号や矢印を出せる
+    for font in [crate::theme::regular(14.0), crate::theme::bold(14.0)] {
+        for text in [
+            "接続切断未設定割り当て確認十字押込遊び他前面配色連携",
+            "□",
+            "×",
+            "○",
+            "△",
+            "↑",
+            "↓",
+            "←",
+            "→",
+            "＋",
+            "－",
+            "…",
+        ] {
+            let ok = h.ctx.fonts_mut(|f| f.has_glyphs(&font, text));
+            assert!(ok, "{text} を表示できません ({font:?})");
+        }
     }
+}
+
+/// コントローラーの図のボタンをクリックすると、キーボードとゲームパッドのどちらで押しても割り当たる。
+#[test]
+fn assign_by_clicking_the_controller_picture() {
+    let fx = Fixture::new("picture");
+    let mut h = harness(fx.app(vec![dongle(true)]));
+    let shared = h.state().shared();
+    let mut worker = Worker::default();
+    let saved = || std::fs::read_to_string(fx.dir.join("mapping.txt")).unwrap();
+
+    click(&mut h, "図の A");
+    assert_eq!(shared.lock().unwrap().capture, Some(Capture::Any));
+    h.get_by_label("A のキーボード: キーを押す…");
+    h.get_by_label("A のゲームパッド: ボタンを押す…");
+    feed(&shared, &mut worker, &[]);
+    feed(&shared, &mut worker, &[0x51]);
+    h.run_steps(2);
+    h.get_by_label("A のキーボード: Q");
+    h.get_by_label("A のゲームパッド: B");
+    assert!(saved().contains("\nq = a\n"), "{}", saved());
+    feed(&shared, &mut worker, &[]);
+
+    // ゲームパッドのボタンを押せば、ゲームパッドの方に割り当たる
+    click(&mut h, "図の ZR");
+    feed_dualsense(&shared, &mut worker, 0);
+    feed_dualsense(&shared, &mut worker, 1);
+    h.run_steps(2);
+    h.get_by_label("ZR のゲームパッド: □");
+    h.get_by_label("ZR のキーボード: Space");
+    assert!(saved().contains("\njoy:button1 = zr\n"), "{}", saved());
+    feed_dualsense(&shared, &mut worker, 0);
+
+    // もう一度クリックすると取り消せる。スティックは押し込みの割り当てになる
+    click(&mut h, "図の L スティック押し込み");
+    assert_eq!(shared.lock().unwrap().capture, Some(Capture::Any));
+    click(&mut h, "図の L スティック押し込み");
+    assert_eq!(shared.lock().unwrap().capture, None);
+
+    // 図は、Switch へ送っている入力に合わせて変わる (ここでは落ちないことだけ確かめる)
+    feed(&shared, &mut worker, &[0x51, 0x57]);
+    h.run_steps(2);
+    assert!(shared.lock().unwrap().state.left.1 > 0.9);
+}
+
+/// 「AI・外部ツールからの操作を受け付ける」は、オンにした間だけ受け付ける。
+#[test]
+fn the_api_is_open_only_while_the_switch_is_on() {
+    let fx = Fixture::new("api");
+    // 空いているポートを使わせる
+    std::fs::write(fx.dir.join("gui-settings.txt"), "api-port = 0\n").unwrap();
+    let app = fx.app(vec![dongle(true)]);
+    let shared = app.shared();
+    let input = mixer::spawn(shared.clone(), None);
+    let mut h = harness(app);
+    let call = |port: u16, method: &str, params: serde_json::Value| {
+        http::call(port, method, &params, Some(Duration::from_secs(10)))
+    };
+
+    // 最初は受け付けていない
+    assert_eq!(h.state().api_port(), None);
+    h.get_by_label_contains("オンにすると、この PC で動く AI");
+
+    click(&mut h, "AI・外部ツールからの操作を受け付ける");
+    let port = h.state().api_port().expect("受付が始まる");
+    h.get_by_label(&format!("http://127.0.0.1:{port}"));
+    h.get_by_label("まだ操作は届いていません");
+    assert!(fx.settings().lines().any(|l| l == "api = 1"));
+    let status = call(port, "status", serde_json::json!({})).unwrap();
+    assert_eq!(status["state"], "idle");
+    assert_eq!(status["connected"], false);
+
+    // 画面でつないだ接続を、外から操作できる
+    click(&mut h, "接続");
+    wait_for(&mut h, "認識される", |h| {
+        h.query_by_label("接続中 (プレイヤー 1)").is_some()
+    });
+    wait_for(&mut h, "最初の状態が届く", |_| {
+        !fx.buttons().is_empty()
+    });
+    fx.received.lock().unwrap().clear();
+    call(
+        port,
+        "press",
+        serde_json::json!({ "buttons": ["a"], "duration_ms": 40 }),
+    )
+    .unwrap();
+    assert_eq!(fx.buttons(), ["a".to_string(), String::new()]);
+    h.run_steps(2);
+    h.get_by_label("最後の操作: press A (計 1 回)");
+
+    // 受付を止めると、外から押したままにしていた入力は離される
+    call(port, "hold", serde_json::json!({ "buttons": ["zl"] })).unwrap();
+    wait_for(&mut h, "ZL が届く", |_| {
+        fx.buttons().last().is_some_and(|b| b == "zl")
+    });
+    click(&mut h, "AI・外部ツールからの操作を受け付ける");
+    assert_eq!(h.state().api_port(), None);
+    wait_for(&mut h, "ZL が離される", |_| {
+        fx.buttons().last().is_some_and(String::is_empty)
+    });
+    click(&mut h, "AI・外部ツールからの操作を受け付ける");
+    let port = h.state().api_port().expect("受付がまた始まる");
+
+    // 外からつないだり切ったりした結果は、画面にも出る
+    call(port, "disconnect", serde_json::json!({})).unwrap();
+    wait_for(&mut h, "切断される", |h| {
+        h.query_by_label("未接続").is_some()
+    });
+
+    // オフにすると、もう届かない
+    click(&mut h, "AI・外部ツールからの操作を受け付ける");
+    assert_eq!(h.state().api_port(), None);
+    assert!(fx.settings().lines().any(|l| l == "api = 0"));
+    assert!(matches!(
+        call(port, "status", serde_json::json!({})),
+        Err(CallError::Unreachable(_))
+    ));
+
+    // オンのまま終了したら、次に起動したときも受け付ける
+    click(&mut h, "AI・外部ツールからの操作を受け付ける");
+    h.state_mut().shutdown();
+    input.join().unwrap();
+    let again = fx.app(vec![dongle(true)]);
+    let port = again.api_port().expect("起動した時点で受け付けている");
+    assert_eq!(
+        call(port, "status", serde_json::json!({})).unwrap()["state"],
+        "idle"
+    );
+}
+
+/// 状態が続けて変わっても、描き直しを頼むのは 1 回の描き直しにつき 1 回だけ。
+#[test]
+fn a_burst_of_changes_asks_for_one_repaint() {
+    let bell = RepaintBell::default();
+    assert_eq!(bell.ring(), Some(Duration::from_millis(33)));
+    assert_eq!(bell.ring(), None);
+    assert_eq!(bell.ring(), None);
+    bell.painted(true);
+    assert_eq!(bell.ring(), Some(Duration::from_millis(33)));
+    // 他のウィンドウの後ろにあるときは、ゆっくり描く
+    bell.painted(false);
+    assert_eq!(bell.ring(), Some(Duration::from_millis(200)));
+    assert_eq!(bell.ring(), None);
 }

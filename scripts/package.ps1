@@ -16,12 +16,14 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build に失敗しました" }
 $name = "switch-bt-controller-$Version-win64"
 $stage = Join-Path $root "dist\$name"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force (Join-Path $stage "firmware"), (Join-Path $stage "examples") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $stage "firmware"), (Join-Path $stage "examples"), (Join-Path $stage "docs") | Out-Null
 
 Copy-Item "target\release\switch-bt-controller.exe" $stage
 Copy-Item "target\release\switch-bt-controller-gui.exe" $stage
 Copy-Item "README.md" $stage
 Copy-Item "examples\*" (Join-Path $stage "examples")
+# AI や外部ツールから操作するための説明書 (README から docs/ai.md として参照している)
+Copy-Item "docs\ai.md" (Join-Path $stage "docs")
 
 # Realtek のファームウェアは linux-firmware の固定コミットから取得し、ハッシュを照合する
 $commit = "212af7b54ef5a6030c3ca9573e601688fc4ba4a6"

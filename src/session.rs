@@ -1,4 +1,4 @@
-//! Switch との接続を別スレッドで動かす。画面は `Session` を通して状態を見たり止めたりする。
+//! Switch との接続を別スレッドで動かす。画面や API は `Session` を通して状態を見たり止めたりする。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use switch_bt_controller::engine::{Engine, Options, Phase, Start, Status};
-use switch_bt_controller::msg::{ConsoleMsg, Msg};
+use crate::engine::{Engine, Options, Phase, Start, Status};
+use crate::msg::{ConsoleMsg, Msg};
+use crate::notify::Notifier;
 
 /// 動いている接続。
 pub struct Session {
@@ -37,6 +38,7 @@ impl Session {
 
     fn spawn(
         name: &str,
+        notifier: Notifier,
         body: impl FnOnce(
             Sender<Msg>,
             &Receiver<Msg>,
@@ -70,6 +72,7 @@ impl Session {
                 }
                 log::logger().flush();
                 *result.lock().unwrap() = Some(outcome.map_err(|e| format!("{e:#}")));
+                notifier.notify();
             })
             .expect("thread spawn");
         session
@@ -77,17 +80,19 @@ impl Session {
 }
 
 /// 接続を始める関数 (テストでは偽物に差し替える)。
-pub type Starter = Box<dyn FnMut(Options) -> Session>;
+/// 状態が変わるたびに、渡された `Notifier` で知らせる。
+pub type Starter = Box<dyn FnMut(Options, Notifier) -> Session + Send>;
 
 /// 本物: ドングルを開いて Switch とつなぐ。
-pub fn real(opts: Options) -> Session {
-    Session::spawn("engine", move |tx, rx, status, stop| {
+pub fn real(opts: Options, notifier: Notifier) -> Session {
+    let changed = notifier.clone();
+    Session::spawn("engine", notifier, move |tx, rx, status, stop| {
         let mut engine = Engine::start(opts, tx, rx)?;
         if stop.load(Ordering::Relaxed) {
             engine.shutdown();
             return Ok(());
         }
-        engine.set_status_sink(status);
+        engine.set_status_sink(status, Box::new(move || changed.notify()));
         let result = engine.run(rx);
         engine.shutdown();
         result
@@ -96,12 +101,21 @@ pub fn real(opts: Options) -> Session {
 
 /// 偽物: ドングルも Switch も無しで、接続の進み方だけをまねる (画面の確認とテスト用)。
 /// 受け取った入力は `received` に溜める。
-pub fn fake(opts: Options, step: Duration, received: Arc<Mutex<Vec<ConsoleMsg>>>) -> Session {
-    Session::spawn("fake-engine", move |_tx, rx, status, stop| {
+pub fn fake(
+    opts: Options,
+    notifier: Notifier,
+    step: Duration,
+    received: Arc<Mutex<Vec<ConsoleMsg>>>,
+) -> Session {
+    let changed = notifier.clone();
+    Session::spawn("fake-engine", notifier, move |_tx, rx, status, stop| {
         let set = |phase: Phase, registering: bool| {
-            let mut s = status.lock().unwrap();
-            s.phase = phase;
-            s.registering = registering;
+            {
+                let mut s = status.lock().unwrap();
+                s.phase = phase;
+                s.registering = registering;
+            }
+            changed.notify();
         };
         let registering = opts.start == Start::Pair || !opts.pairing_file.exists();
         let script: [(Phase, &str); 3] = [
