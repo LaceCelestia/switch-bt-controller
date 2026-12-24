@@ -11,11 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nusb::descriptors::TransferType;
-use nusb::transfer::{Bulk, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient};
+use nusb::transfer::{
+    Bulk, BulkOrInterrupt, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient,
+    TransferError,
+};
 use nusb::{DeviceInfo, MaybeFuture};
 
 use crate::msg::{Incoming, Msg};
@@ -261,8 +264,132 @@ impl Reassembler {
     }
 }
 
-fn spawn_reader<T: nusb::transfer::BulkOrInterrupt + Send + 'static>(
-    mut ep: nusb::Endpoint<T, In>,
+/// 同時に出しておく受信要求の数
+const TRANSFERS: usize = 4;
+/// 受信に失敗し続けたときに、あきらめるまでの長さ。
+/// ファームウェアを捨てた直後など、チップが立ち直るまでの短い間は失敗することがある
+const RECOVERY_LIMIT: Duration = Duration::from_millis(1500);
+
+/// データの受け口。テストでは差し替える。
+trait Inlet {
+    /// 届いたデータを取り出す。timeout までに届かなければ None
+    fn receive(&mut self, timeout: Duration) -> Option<Result<Vec<u8>, TransferError>>;
+    /// 失敗したあとで、受信し直せる状態にする
+    fn restart(&mut self);
+}
+
+/// ドングルの IN エンドポイント。受信要求をいつも出しておき、取りこぼさないようにする。
+struct Pipe<T: BulkOrInterrupt> {
+    ep: nusb::Endpoint<T, In>,
+    /// 1 回の受信要求の長さ (最大パケット長の倍数)
+    len: usize,
+}
+
+impl<T: BulkOrInterrupt> Pipe<T> {
+    fn new(ep: nusb::Endpoint<T, In>) -> Pipe<T> {
+        let mps = ep.max_packet_size().max(1);
+        let mut pipe = Pipe {
+            ep,
+            len: (1024 / mps).max(1) * mps,
+        };
+        pipe.fill();
+        pipe
+    }
+
+    fn fill(&mut self) {
+        while self.ep.pending() < TRANSFERS {
+            let buf = self.ep.allocate(self.len);
+            self.ep.submit(buf);
+        }
+    }
+}
+
+impl<T: BulkOrInterrupt> Inlet for Pipe<T> {
+    fn receive(&mut self, timeout: Duration) -> Option<Result<Vec<u8>, TransferError>> {
+        let c = self.ep.wait_next_complete(timeout)?;
+        let result = c.status.map(|()| c.buffer[..c.actual_len].to_vec());
+        if result.is_ok() {
+            let mut buf = c.buffer;
+            buf.clear();
+            buf.set_requested_len(self.len);
+            self.ep.submit(buf);
+        }
+        Some(result)
+    }
+
+    fn restart(&mut self) {
+        // 出してある要求をすべて引き上げてから、エンドポイントの停止状態を解く
+        self.ep.cancel_all();
+        while self.ep.pending() > 0 {
+            if self.ep.wait_next_complete(Duration::from_secs(1)).is_none() {
+                log::debug!("USB の受信要求を取り消せません");
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+        if let Err(e) = self.ep.clear_halt().wait() {
+            log::debug!("USB の受信を立て直せません: {e}");
+        }
+        self.fill();
+    }
+}
+
+/// 受信したデータを HCI パケットに組み立てて送る。止める合図があるか、受信できなくなるまで続ける。
+fn read_packets(
+    inlet: &mut impl Inlet,
+    kind: Kind,
+    tx: &Sender<Msg>,
+    stop: &AtomicBool,
+    recovery_limit: Duration,
+) {
+    let mut re = Reassembler {
+        kind,
+        buf: Vec::new(),
+    };
+    // 失敗し始めた時刻。受信できるようになったら None に戻す
+    let mut failing_since = None;
+    loop {
+        // 止める合図を見られるよう、短い間隔で待ち直す
+        let received = inlet.receive(Duration::from_millis(100));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match received {
+            None => {
+                failing_since = None;
+                // 続きが来ないまま残っている切れ端は、次のパケットとつなげない
+                re.buf.clear();
+            }
+            Some(Ok(data)) => {
+                failing_since = None;
+                let mut closed = false;
+                re.push(&data, |pkt| {
+                    let m = match kind {
+                        Kind::Event => Incoming::Event(pkt),
+                        Kind::Acl => Incoming::Acl(pkt),
+                    };
+                    closed |= tx.send(Msg::Hci(m)).is_err();
+                });
+                if closed {
+                    return;
+                }
+            }
+            Some(Err(e)) => {
+                let since = *failing_since.get_or_insert_with(Instant::now);
+                if e == TransferError::Disconnected || since.elapsed() >= recovery_limit {
+                    let _ = tx.send(Msg::Hci(Incoming::Error(format!("USB 受信エラー: {e}"))));
+                    return;
+                }
+                log::debug!("USB 受信エラー: {e} (受信し直します)");
+                re.buf.clear();
+                inlet.restart();
+            }
+        }
+    }
+}
+
+fn spawn_reader<T: BulkOrInterrupt + Send + 'static>(
+    ep: nusb::Endpoint<T, In>,
     tx: Sender<Msg>,
     kind: Kind,
     stop: Arc<AtomicBool>,
@@ -275,58 +402,106 @@ where
             Kind::Event => "hci-evt".into(),
             Kind::Acl => "hci-acl".into(),
         })
-        .spawn(move || {
-            let mps = ep.max_packet_size().max(1);
-            let len = (1024 / mps).max(1) * mps;
-            for _ in 0..4 {
-                let buf = ep.allocate(len);
-                ep.submit(buf);
-            }
-            let mut re = Reassembler {
-                kind,
-                buf: Vec::new(),
-            };
-            loop {
-                // 止める合図を見られるよう、短い間隔で待ち直す
-                let Some(c) = ep.wait_next_complete(Duration::from_millis(100)) else {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    continue;
-                };
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Err(e) = c.status {
-                    let _ = tx.send(Msg::Hci(Incoming::Error(format!("USB 受信エラー: {e}"))));
-                    return;
-                }
-                let data = &c.buffer[..c.actual_len];
-                let mut closed = false;
-                re.push(data, |pkt| {
-                    let m = match kind {
-                        Kind::Event => Incoming::Event(pkt),
-                        Kind::Acl => Incoming::Acl(pkt),
-                    };
-                    if tx.send(Msg::Hci(m)).is_err() {
-                        closed = true;
-                    }
-                });
-                if closed {
-                    return;
-                }
-                let mut buf = c.buffer;
-                buf.clear();
-                buf.set_requested_len(len);
-                ep.submit(buf);
-            }
-        })
+        .spawn(move || read_packets(&mut Pipe::new(ep), kind, &tx, &stop, RECOVERY_LIMIT))
         .expect("thread spawn")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::mpsc;
+
     use super::*;
+
+    /// 台本どおりにデータや失敗を返す受け口。台本が終わったら、止める合図を出す。
+    struct Script<'a> {
+        steps: VecDeque<Option<Result<Vec<u8>, TransferError>>>,
+        restarts: usize,
+        stop: &'a AtomicBool,
+    }
+
+    impl Inlet for Script<'_> {
+        fn receive(&mut self, _: Duration) -> Option<Result<Vec<u8>, TransferError>> {
+            self.steps.pop_front().unwrap_or_else(|| {
+                self.stop.store(true, Ordering::Relaxed);
+                None
+            })
+        }
+
+        fn restart(&mut self) {
+            self.restarts += 1;
+        }
+    }
+
+    /// 台本を最後まで流して、届いたイベント、知らせた失敗、受信し直した回数を返す。
+    fn play(
+        steps: Vec<Option<Result<Vec<u8>, TransferError>>>,
+        limit: Duration,
+    ) -> (Vec<Vec<u8>>, Vec<String>, usize) {
+        let stop = AtomicBool::new(false);
+        let mut script = Script {
+            steps: steps.into(),
+            restarts: 0,
+            stop: &stop,
+        };
+        let (tx, rx) = mpsc::channel();
+        read_packets(&mut script, Kind::Event, &tx, &stop, limit);
+        drop(tx);
+        let (mut events, mut errors) = (Vec::new(), Vec::new());
+        for m in rx {
+            match m {
+                Msg::Hci(Incoming::Event(e)) => events.push(e),
+                Msg::Hci(Incoming::Error(e)) => errors.push(e),
+                _ => panic!("想定外の知らせです"),
+            }
+        }
+        (events, errors, script.restarts)
+    }
+
+    #[test]
+    fn receiving_recovers_from_short_failures() {
+        let event = |n: u8| vec![0x0E, 0x01, n];
+        let long = Duration::from_secs(60);
+
+        // チップが立ち直るまでの失敗は、受信し直して乗り切る。壊れかけのパケットは捨てる
+        let (events, errors, restarts) = play(
+            vec![
+                Some(Ok(event(1))),
+                Some(Ok(vec![0x0E, 0x04, 0x01])),
+                Some(Err(TransferError::Stall)),
+                Some(Err(TransferError::Fault)),
+                Some(Ok(event(2))),
+            ],
+            long,
+        );
+        assert_eq!(events, [event(1), event(2)]);
+        assert_eq!((errors.len(), restarts), (0, 2));
+
+        // 続きが来ない切れ端は、次のパケットとつなげない
+        let (events, _, _) = play(
+            vec![Some(Ok(vec![0x0E, 0x04, 0x01])), None, Some(Ok(event(3)))],
+            long,
+        );
+        assert_eq!(events, [event(3)]);
+
+        // 抜かれたときは、すぐに知らせてやめる
+        let (events, errors, restarts) = play(
+            vec![Some(Err(TransferError::Disconnected)), Some(Ok(event(4)))],
+            long,
+        );
+        assert_eq!((events.len(), errors.len(), restarts), (0, 1, 0));
+
+        // 失敗し続けるときは、上限を過ぎたら知らせてやめる
+        let failing = || Some(Err(TransferError::Stall));
+        let (_, errors, restarts) = play(vec![failing(), failing()], Duration::ZERO);
+        assert_eq!((errors.len(), restarts), (1, 0));
+        // 間に受信できていれば、数え直す
+        let (events, errors, _) = play(
+            vec![failing(), None, failing(), Some(Ok(event(5)))],
+            Duration::from_millis(200),
+        );
+        assert_eq!((events.len(), errors.len()), (1, 0));
+    }
 
     #[test]
     fn picks_the_only_usable_dongle() {
