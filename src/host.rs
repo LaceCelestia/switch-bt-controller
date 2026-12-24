@@ -488,14 +488,19 @@ impl Host {
                 }
             }
             evt::ROLE_CHANGE if p.len() >= 8 => {
-                log::debug!(
-                    "ロール変更: {}",
-                    if p[7] == 0 {
-                        "マスター"
-                    } else {
-                        "スレーブ"
-                    }
-                );
+                let role = if p[7] == 0 {
+                    "マスター"
+                } else {
+                    "スレーブ"
+                };
+                match p[0] {
+                    0 => log::debug!("ロール変更: {role}"),
+                    // 起きた直後の Switch 2 で見たことがある。Switch 2 が接続を切り、つなぎ直すと成功した
+                    status => log::debug!(
+                        "ロール変更に失敗: {} (0x{status:02X})。{role}のまま",
+                        hci::status_name(status)
+                    ),
+                }
             }
             evt::MODE_CHANGE if p.len() >= 6 => {
                 let mode = match p[3] {

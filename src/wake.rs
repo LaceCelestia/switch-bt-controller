@@ -52,6 +52,8 @@ pub struct Timing {
     pub find_limit: Duration,
     /// 起きた本体に認識されてから、ロック画面を閉じる A を押すまで
     pub unlock_delay: Duration,
+    /// 切断されてから、つなぎ直すまで
+    pub reconnect_delay: Duration,
 }
 
 impl Default for Timing {
@@ -62,6 +64,7 @@ impl Default for Timing {
             after_answer: Duration::from_secs(1),
             find_limit: Duration::from_secs(60),
             unlock_delay: Duration::from_secs(2),
+            reconnect_delay: Duration::from_secs(2),
         }
     }
 }

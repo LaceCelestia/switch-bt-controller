@@ -463,6 +463,10 @@ pub fn next_step(snapshot: &Snapshot) -> String {
             "起こすときに信号をまねるコントローラーを探しています。人に頼んで、Switch 2 をスリープにしてから、プロコン2 をドングルの近くに置いて HOME ボタンを押してもらってください"
                 .to_string()
         }
+        Phase::Connecting | Phase::Handshake if status.refused => {
+            "つながった直後に、Switch 側から切られることが続いています。ほかのコントローラー (プロコン2 など) がつながっていると断られることがあるので、人に頼んで、そのシンクロボタンを 1 回短く押して切ってもらってください。切れると自動でつながります。それでも駄目なら disconnect してから connect を mode=pair で呼び、ペアリングし直します"
+                .to_string()
+        }
         Phase::Connecting => format!(
             "Switch へ接続しています。{}つながらないときは、Switch の電源が入っていて近くにあるかを人に確かめてもらってください。それでも駄目なら disconnect してから connect を mode=pair で呼び、ペアリングし直します",
             if snapshot.can_wake() && status.wake.is_none() {
@@ -517,6 +521,8 @@ pub fn status(service: &Service) -> Value {
         "controller_name": kind.device_name(),
         "player": player,
         "registering": snapshot.registering(),
+        // つながった直後に、Switch 側から切られることが続いている
+        "refused": snapshot.status.as_ref().is_some_and(|s| s.refused),
         "paired": snapshot.paired,
         // スリープ中の Switch 2 を起こす機能 (コントローラーのアドレスは出さない)
         "wake": {
@@ -598,6 +604,7 @@ switch-bt-controller: この PC を Nintendo Switch の {name} として動か�
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Status;
     use crate::service::testing::{Rig, dongle};
 
     fn ok(rig: &Rig, method: &str, params: Value) -> Value {
@@ -804,6 +811,23 @@ mod tests {
             assert!(!text.contains(address), "{text}");
         }
         assert!(help(Kind::Pro).contains("wake"));
+    }
+
+    #[test]
+    fn being_turned_away_is_explained() {
+        let rig = Rig::new("api-refused", vec![dongle()]);
+        rig.pair();
+        assert_eq!(ok(&rig, "status", json!({}))["refused"], false);
+        let mut snapshot = rig.service.snapshot();
+        for phase in [Phase::Connecting, Phase::Handshake] {
+            snapshot.status = Some(Status {
+                phase,
+                refused: true,
+                ..Status::default()
+            });
+            let text = next_step(&snapshot);
+            assert!(text.contains("ほかのコントローラー"), "{text}");
+        }
     }
 
     #[test]

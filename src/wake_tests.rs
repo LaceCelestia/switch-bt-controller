@@ -55,6 +55,7 @@ fn timing() -> Timing {
         after_answer: Duration::from_millis(30),
         find_limit: Duration::from_millis(400),
         unlock_delay: Duration::from_millis(80),
+        reconnect_delay: Duration::from_millis(50),
     }
 }
 
@@ -89,6 +90,10 @@ struct State {
     asleep: bool,
     /// 起動信号に反応しない
     deaf: bool,
+    /// 次の接続を、認証の途中で切る (起きた直後の実機で見た動き)
+    drops_link: bool,
+    /// HID のチャンネルが開いたところで切る (プロコン2 がつながっている間の実機で見た動き)
+    refuses: bool,
     /// 周りの機器が出している広告 (LE Advertising Report の中身)
     around: Vec<Vec<u8>>,
     /// つながったあとのやり取りの進み具合
@@ -120,6 +125,8 @@ impl Dongle {
             unplugged: false,
             asleep: true,
             deaf: false,
+            drops_link: false,
+            refuses: false,
             around: Vec::new(),
             handshake: 0,
             reports: Vec::new(),
@@ -160,6 +167,11 @@ impl Dongle {
 }
 
 impl State {
+    /// このコマンドを受け取った回数。
+    fn count(&self, opcode: u16) -> usize {
+        self.log.iter().filter(|(o, _)| *o == opcode).count()
+    }
+
     /// 今名乗っているアドレス。
     fn address(&self) -> BdAddr {
         self.firmware.flatten().unwrap_or(addr(DONGLE))
@@ -314,6 +326,10 @@ impl State {
                 let known = !self.asleep && self.address() == addr(DONGLE);
                 self.handshake = 0;
                 dongle.later(15, move |s| {
+                    if s.drops_link {
+                        // 主導権を Switch 側に移すのに失敗して、こちらがマスターのままになる
+                        s.event(evt::ROLE_CHANGE, &[&[0x35], &peer.0[..], &[0x00]].concat());
+                    }
                     let status = if known { 0x00 } else { 0x04 };
                     let mut r = vec![status, h[0], h[1]];
                     r.extend_from_slice(&peer.0);
@@ -328,6 +344,9 @@ impl State {
             op::LINK_KEY_REQUEST_REPLY => {
                 assert_eq!(p[6..], KEY);
                 self.complete(opcode, 0, &peer.0);
+                if std::mem::take(&mut self.drops_link) {
+                    return self.event(evt::DISCONNECTION_COMPLETE, &[0x00, h[0], h[1], 0x13]);
+                }
                 self.event(evt::AUTHENTICATION_COMPLETE, &[0x00, h[0], h[1]]);
             }
             op::SET_CONNECTION_ENCRYPTION => {
@@ -417,6 +436,10 @@ impl State {
                     self.signalling(0x05, p[1], &[host_cids[i], 0, 0]);
                 }
                 // 設定の応答: Interrupt チャンネルまで済んだら、初期化のやり取りを始める
+                0x05 if p[1] == 0x21 && self.refuses => {
+                    let h = HANDLE.to_le_bytes();
+                    self.event(evt::DISCONNECTION_COMPLETE, &[0x00, h[0], h[1], 0x13]);
+                }
                 0x05 if p[1] == 0x21 => self.next_subcommand(host_cids[1]),
                 _ => {}
             }
@@ -696,6 +719,49 @@ fn a_is_pressed_once_to_leave_the_lock_screen() {
         before = now;
     }
     assert_eq!(presses, 1);
+    b.quit();
+}
+
+#[test]
+fn a_link_dropped_right_after_waking_is_made_again() {
+    let mut b = Bench::new("dropped");
+    b.dongle.lock().drops_link = true;
+    b.start(Start::Wake { unlock: true });
+    b.wait_ready();
+    assert_eq!(b.dongle.sent(op::CREATE_CONNECTION).len(), 2);
+    // つなぎ直すだけで、起こすところからはやり直さない
+    assert_eq!(b.dongle.sent(op::LE_SET_ADVERTISING_DATA).len(), 1);
+    assert_eq!(
+        b.sink.status.lock().unwrap().wake,
+        Some(Outcome::Answered),
+        "起こした結果は、つなぎ直しても残る"
+    );
+    b.dongle.wait("ロック画面を閉じる A が押される", |s| {
+        s.reports.iter().any(|(_, r)| *r == a_button())
+    });
+    b.quit();
+}
+
+#[test]
+fn being_turned_away_is_reported_until_it_connects() {
+    let mut b = Bench::new("refused");
+    {
+        let mut state = b.dongle.lock();
+        state.asleep = false;
+        state.refuses = true;
+    }
+    let refused = |b: &Bench| b.sink.status.lock().unwrap().refused;
+    b.start(Start::Auto);
+    b.dongle
+        .wait("1 回目の接続", |s| s.count(op::CREATE_CONNECTION) == 1);
+    assert!(!refused(&b), "まだ一度も切られていない");
+    b.dongle.wait("切られても、つなぎ直しを続ける", |s| {
+        s.count(op::CREATE_CONNECTION) >= 4
+    });
+    assert!(refused(&b));
+    b.dongle.lock().refuses = false;
+    b.wait_ready();
+    assert!(!refused(&b), "つながったら、断られていたことは忘れる");
     b.quit();
 }
 

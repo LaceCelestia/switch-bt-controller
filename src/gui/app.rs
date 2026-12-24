@@ -660,6 +660,10 @@ impl GuiApp {
                     .to_string()
             }
             Phase::Pairing => CHANGE_GRIP.to_string(),
+            Phase::Connecting | Phase::Handshake if status.refused => {
+                "つながった直後に、Switch 側から切られています。プロコン2 など、ほかのコントローラーがつながっていたら、そのシンクロボタンを 1 回短く押して切ってください。自動でつなぎ直します。"
+                    .to_string()
+            }
             Phase::Connecting if status.wake == Some(Outcome::NoAnswer) => {
                 "起動信号に反応がありませんでした。もう起きているかもしれないので、つなぎに行っています。つながらないときは、ドングルを Switch に近づけてやり直してください。"
                     .to_string()
@@ -823,9 +827,11 @@ impl GuiApp {
                 self.connect(Start::Pair);
             }
         } else {
-            // つなぎに行って返事が無いときは、その場で起こせる
+            // つなぎに行って返事が無いときは、その場で起こせる (すぐ切られるときは、もう起きている)
             let waiting = snap.phase() == Some(&Phase::Connecting) && !snap.stopping;
+            let refused = snap.status.as_ref().is_some_and(|s| s.refused);
             if waiting
+                && !refused
                 && snap.can_wake()
                 && theme::primary_button(ui, "スリープから起こす", size).clicked()
             {

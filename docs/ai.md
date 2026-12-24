@@ -163,6 +163,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:39715/press -Body '{"buttons": [
 | `connected` | 操作できる状態なら `true` |
 | `next_step` | 次にやることの案内 (人の手が必要なことも、ここに書かれます) |
 | `registering` | Switch が「持ちかた/順番を変える」の画面にいる間は `true` |
+| `refused` | つながった直後に Switch 側から切られることが続いていれば `true`。ほかのコントローラー (プロコン2 など) がつながっていると起きることがある |
 | `controller` | `pro` / `joycon-l` / `joycon-r` |
 | `buttons` | 今のコントローラーで使えるボタンの名前 |
 | `input` | 今 Switch へ送っている入力 (手元の入力と API からの入力を合わせたもの) |

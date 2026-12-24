@@ -1,5 +1,8 @@
 //! HCI の定数・パケット組み立て・アドレス処理。
 
+/// 切断の理由: 相手側が切った。
+pub const REMOTE_TERMINATED: u8 = 0x13;
+
 /// Bluetooth デバイスアドレス。HCI 上の並び（リトルエンディアン）のまま保持する。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BdAddr(pub [u8; 6]);
@@ -153,7 +156,9 @@ pub fn status_name(code: u8) -> &'static str {
         0x12 => "Invalid HCI Command Parameters",
         0x13 => "Remote User Terminated Connection",
         0x16 => "Connection Terminated by Local Host",
+        0x21 => "Role Change Not Allowed",
         0x22 => "LMP Response Timeout",
+        0x35 => "Role Switch Failed",
         _ => "?",
     }
 }

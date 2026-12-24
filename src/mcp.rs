@@ -294,6 +294,7 @@ fn status_text(status: &Value) -> String {
         "controller_name",
         "player",
         "registering",
+        "refused",
         "paired",
         "wake",
         "error",

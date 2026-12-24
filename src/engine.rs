@@ -92,6 +92,8 @@ pub struct Status {
     pub registering: bool,
     /// 起こしてからつなぐときの、起動信号への反応。起こしていなければ None
     pub wake: Option<Outcome>,
+    /// つながった直後に、Switch 側から切られることが続いている
+    pub refused: bool,
 }
 
 /// 状態を書き込む先と、書き込んだことを知らせる口 (画面付き版と API)。
@@ -182,6 +184,10 @@ pub struct Engine {
     retry_at: Option<Instant>,
     attempts: u32,
     ready_announced: bool,
+    /// 今の接続で、HID のチャンネルまで開いた
+    hid_opened: bool,
+    /// 認識される前に Switch 側から切られた回数。認識されると 0 に戻る
+    refusals: u32,
     /// ドングルの準備をしている間に届いた操作。動き始めたら、届いた順に反映する
     deferred: Vec<ConsoleMsg>,
     /// 起こしてからつないでいるときの、起動信号への反応
@@ -202,6 +208,12 @@ enum Exit {
         unlock: bool,
     },
 }
+
+/// この回数だけ続けて切られたら、断られているとみなして案内を出す。
+const REFUSED_AFTER: u32 = 2;
+
+/// この回数だけ続けて返事が無ければ、断られていたのは前の話とみなす (スリープに入ったなど)。
+const REFUSAL_FORGOTTEN_AFTER: u32 = 5;
 
 const PAIR_GUIDE: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…";
 
@@ -398,6 +410,8 @@ impl Engine {
             retry_at: None,
             attempts: 0,
             ready_announced: false,
+            hid_opened: false,
+            refusals: 0,
             deferred,
             wake: outcome,
             unlock_press: None,
@@ -455,6 +469,7 @@ impl Engine {
             switch: self.pairing.as_ref().map(|p| p.switch),
             registering: self.mode == Mode::Pair,
             wake: self.wake,
+            refused: self.refusals >= REFUSED_AFTER,
         }
     }
 
@@ -519,6 +534,7 @@ impl Engine {
                 self.pairing = Some(p);
             }
             HostEvent::HidOpen { .. } => {
+                self.hid_opened = true;
                 // つながる途中で押されていたボタンやスティックは、そのまま引き継ぐ
                 self.reset_procon();
                 self.next_report = now;
@@ -534,6 +550,7 @@ impl Engine {
                 }
                 if self.procon.is_ready() && !self.ready_announced {
                     self.ready_announced = true;
+                    self.refusals = 0;
                     console::READY.store(true, Ordering::Relaxed);
                     let n = self
                         .procon
@@ -580,6 +597,9 @@ impl Engine {
                         hci::status_name(status)
                     );
                 }
+                if self.attempts >= REFUSAL_FORGOTTEN_AFTER {
+                    self.refusals = 0;
+                }
                 self.retry_at = Some(now + Duration::from_secs(3));
             }
             HostEvent::AuthFailed { status } => {
@@ -595,9 +615,17 @@ impl Engine {
                     "切断されました: {} (0x{reason:02X})",
                     hci::status_name(reason)
                 );
+                let opened = std::mem::take(&mut self.hid_opened);
                 if std::mem::take(&mut self.ready_announced) {
                     // 起こしてつなぐのは、もう済んでいる
                     self.wake = None;
+                } else if opened && reason == hci::REMOTE_TERMINATED {
+                    self.refusals += 1;
+                    if self.refusals == REFUSED_AFTER {
+                        log::warn!(
+                            "つながった直後に、Switch 側から切られることが続いています。プロコン2 など、ほかのコントローラーがつながっていると断られることがあります。そのコントローラーのシンクロボタンを 1 回短く押して切ると、自動でつなぎ直します"
+                        );
+                    }
                 }
                 console::READY.store(false, Ordering::Relaxed);
                 self.unlock_press = None;
@@ -607,7 +635,7 @@ impl Engine {
                     self.mode = Mode::Connect;
                     self.host.pairing_mode = false;
                     self.attempts = 0;
-                    self.retry_at = Some(now + Duration::from_secs(2));
+                    self.retry_at = Some(now + self.timing.reconnect_delay);
                 } else {
                     self.begin();
                 }
