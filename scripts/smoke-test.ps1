@@ -66,9 +66,18 @@ $exePath = (Resolve-Path $Exe).Path
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sbc-smoke-api-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $port = Get-FreePort
+# スリープから起こす準備: ペアリング済みで、まねるコントローラーも登録してある (アドレスは架空のもの)
+$pairing = Join-Path $tmp "pairing.txt"
+$wake = Join-Path $tmp "wake-controller.txt"
+Set-Content -Path $pairing -Encoding ascii -Value @(
+    "adapter=00:1A:7D:DA:71:13", "switch=98:B6:E9:12:34:56", "link_key=$('5A' * 16)")
+$out = Invoke-Exe @("wake-setup", "11:22:33:44:55:66", "--wake-file", $wake)
+if (-not (Test-Path $wake)) { throw "wake-setup がコントローラーを登録しませんでした" }
+if ($out -match "11:22:33") { throw "wake-setup がアドレスの全体を表示しています" }
 Write-Host "> switch-bt-controller serve --fake-engine --no-connect --port $port"
 $serve = Start-Process -FilePath $exePath -PassThru `
-    -ArgumentList @("serve", "--fake-engine", "--no-connect", "--no-log", "--port", "$port") `
+    -ArgumentList @("serve", "--fake-engine", "--no-connect", "--no-log", "--port", "$port",
+        "--pairing-file", "`"$pairing`"", "--wake-file", "`"$wake`"") `
     -RedirectStandardOutput (Join-Path $tmp "serve.out") -RedirectStandardError (Join-Path $tmp "serve.err")
 try {
     # 待ち受けが始まるのを待つ
@@ -111,6 +120,15 @@ try {
 
     $status = & $call @("disconnect")
     Assert-Equal $status.state "idle" "切断後の state"
+
+    # スリープから起こしてつなぐ (偽の接続なので、進み方だけ)
+    Assert-Equal $status.wake.available $true "起こす用意ができているか"
+    $status = & $call @("wake", "unlock=true", "wait_ms=20000")
+    Assert-Equal $status.state "ready" "起こしたあとの state"
+    Assert-Equal $status.wake.result "answered" "起動信号への反応"
+    & $call @("disconnect") | Out-Null
+    Invoke-Exe @("wake-setup", "clear", "--wake-file", $wake) | Out-Null
+    if (Test-Path $wake) { throw "wake-setup clear が登録を消しませんでした" }
 } finally {
     if (-not $serve.HasExited) { Stop-Process -Id $serve.Id -Force }
     $serve.WaitForExit(5000) | Out-Null
@@ -163,7 +181,7 @@ try {
     $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
     $result = Invoke-Mcp $mcp 2 "tools/list" '{}'
     $names = @($result.tools | ForEach-Object { $_.name }) -join " "
-    Assert-Equal $names "status connect disconnect press hold release stick run_script stop" "MCP のツールの一覧"
+    Assert-Equal $names "status connect wake disconnect press hold release stick run_script stop" "MCP のツールの一覧"
     $result = Invoke-Mcp $mcp 3 "tools/call" '{"name":"connect","arguments":{"wait_seconds":20}}'
     $text = $result.content[0].text
     if ($result.isError -or $text -notmatch '"state": "ready"') { throw "MCP の connect が想定と違います: $text" }

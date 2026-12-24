@@ -82,8 +82,16 @@ pub mod op {
     pub const READ_LOCAL_VERSION_INFORMATION: u16 = 0x1001;
     pub const READ_BUFFER_SIZE: u16 = 0x1005;
     pub const READ_BD_ADDR: u16 = 0x1009;
+    // LE Controller (OGF 0x08)
+    pub const LE_SET_ADVERTISING_PARAMETERS: u16 = 0x2006;
+    pub const LE_SET_ADVERTISING_DATA: u16 = 0x2008;
+    pub const LE_SET_ADVERTISING_ENABLE: u16 = 0x200A;
+    pub const LE_SET_SCAN_PARAMETERS: u16 = 0x200B;
+    pub const LE_SET_SCAN_ENABLE: u16 = 0x200C;
     // Realtek vendor commands
     pub const RTL_DOWNLOAD: u16 = 0xFC20;
+    /// 書き込んだファームウェアを捨てて ROM の状態に戻す。応答は返らないことがある
+    pub const RTL_DROP_FIRMWARE: u16 = 0xFC66;
     pub const RTL_READ_ROM_VERSION: u16 = 0xFC6D;
 }
 
@@ -107,7 +115,16 @@ pub mod evt {
     pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
     pub const USER_PASSKEY_REQUEST: u8 = 0x34;
     pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+    pub const LE_META: u8 = 0x3E;
+
+    // LE Meta イベントの種類 (パラメータの先頭 1 バイト)
+    pub const LE_CONNECTION_COMPLETE: u8 = 0x01;
+    pub const LE_ADVERTISING_REPORT: u8 = 0x02;
+    pub const LE_ENHANCED_CONNECTION_COMPLETE: u8 = 0x0A;
 }
+
+/// 受け取るイベントの種類 (Set Event Mask)。SSP 関連と LE Meta (ビット 61) まで含む。
+pub const EVENT_MASK: u64 = 0x3DBF_F807_FFFB_FFFF;
 
 /// HCI コマンドパケット（USB の control 転送にそのまま載せる形）を作る。
 pub fn command(opcode: u16, params: &[u8]) -> Vec<u8> {

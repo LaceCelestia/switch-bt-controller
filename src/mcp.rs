@@ -38,6 +38,7 @@ const INSTRUCTIONS: &str = "\
 press / hold / release / stick / run_script で操作できる。status の next_step に、次にやることが書いてある。
 初めての接続では、人が Switch の「コントローラー」→「持ちかた/順番を変える」の画面を開く必要がある。\
 つながった直後に registering が true なら、その画面にいるので、next_step のとおりにボタンを押して閉じる。
+Switch 2 がスリープしているときは、connect の代わりに wake を使うと、起こしてからつなぐ (status の wake.available が true のとき)。
 タイミングが大事な操作や続けて行う操作は、run_script で 1 回にまとめると正確に実行される。\
 Switch の画面は見えないので、結果は人に確かめてもらうこと。";
 
@@ -76,7 +77,7 @@ impl Backend for Auto {
         }
         api::call(&self.service, method, params).map_err(|mut e| {
             // 画面付き版がドングルを使っていると、ここからは開けない
-            if method == "connect" && e.code == "failed" {
+            if matches!(method, "connect" | "wake") && e.code == "failed" {
                 e.message.push_str(GUI_HINT);
             }
             e
@@ -125,6 +126,27 @@ pub fn tools() -> Value {
                         "minimum": 0,
                         "maximum": 120,
                         "description": "認識されるまで待つ長さ (秒)。既定は 20",
+                    },
+                },
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "wake",
+            "title": "スリープから起こしてつなぐ",
+            "description": "スリープ中の Switch 2 を起こしてからつなぎ、認識されるまで待ってから状態を返す。もうつながっていれば何もしない。使えるのは、ペアリング済みで、起こすときに信号をまねるコントローラー (プロコン2) を人が登録してあるとき (status の wake.available が true)。初代の Switch は起こせない。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "unlock": {
+                        "type": "boolean",
+                        "description": "true にすると、起きてつながったあと A を 1 回押してロック画面を閉じ、スリープ前の画面に戻す。既定は false",
+                    },
+                    "wait_seconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 120,
+                        "description": "認識されるまで待つ長さ (秒)。既定は 40",
                     },
                 },
                 "additionalProperties": false,
@@ -273,6 +295,7 @@ fn status_text(status: &Value) -> String {
         "player",
         "registering",
         "paired",
+        "wake",
         "error",
         "input",
         "held_by_api",
@@ -294,6 +317,21 @@ fn status_text(status: &Value) -> String {
     format!("{{\n{}\n}}", lines.join(",\n"))
 }
 
+/// wait_seconds の値 (省略すると default 秒) を、ミリ秒にして返す。
+fn wait_ms(args: &Value, default: f64) -> Result<f64, ApiError> {
+    let seconds = match args.get("wait_seconds") {
+        None | Some(Value::Null) => default,
+        Some(v) => v
+            .as_f64()
+            .filter(|s| (0.0..=120.0).contains(s))
+            .ok_or_else(|| ApiError {
+                code: "bad_request",
+                message: "wait_seconds は 0 から 120 の数値で指定してください".to_string(),
+            })?,
+    };
+    Ok((seconds * 1000.0).round())
+}
+
 /// ツールを実行して、返す文章を作る。Err(None) は「そのツールは無い」。
 fn run_tool(backend: &dyn Backend, name: &str, args: &Value) -> Result<String, Option<ApiError>> {
     let empty = json!({});
@@ -307,21 +345,18 @@ fn run_tool(backend: &dyn Backend, name: &str, args: &Value) -> Result<String, O
     let text = match name {
         "status" => status_text(&backend.call("status", &empty)?),
         "connect" => {
-            let seconds = match args.get("wait_seconds") {
-                None | Some(Value::Null) => 20.0,
-                Some(v) => v
-                    .as_f64()
-                    .filter(|s| (0.0..=120.0).contains(s))
-                    .ok_or_else(|| ApiError {
-                        code: "bad_request",
-                        message: "wait_seconds は 0 から 120 の数値で指定してください".to_string(),
-                    })?,
-            };
-            let mut params = json!({ "wait_ms": (seconds * 1000.0).round() });
+            let mut params = json!({ "wait_ms": wait_ms(args, 20.0)? });
             if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                 params["mode"] = mode.clone();
             }
             status_text(&backend.call("connect", &params)?)
+        }
+        "wake" => {
+            let params = json!({
+                "wait_ms": wait_ms(args, 40.0)?,
+                "unlock": args.get("unlock"),
+            });
+            status_text(&backend.call("wake", &params)?)
         }
         "disconnect" => status_text(&backend.call("disconnect", &empty)?),
         "press" | "hold" | "release" | "stick" | "stop" => message(&backend.call(name, args)?),
@@ -615,7 +650,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let text = String::from_utf8(self.sink.0.lock().unwrap().clone()).unwrap();
-                for line in text.lines() {
+                // まだ書いている途中の行は読まない
+                let written = text.rfind('\n').map_or("", |end| &text[..end]);
+                for line in written.lines() {
                     let v: Value = serde_json::from_str(line).expect("1 行に 1 つの JSON");
                     assert_eq!(v["jsonrpc"], "2.0");
                     if &v["id"] == id {
@@ -698,6 +735,7 @@ mod tests {
             [
                 "status",
                 "connect",
+                "wake",
                 "disconnect",
                 "press",
                 "hold",
@@ -751,6 +789,21 @@ mod tests {
         let (text, error) = c.tool("disconnect", Value::Null);
         assert!(!error && text.contains("\"state\": \"idle\""), "{text}");
 
+        // スリープから起こす
+        rig.pair();
+        let (text, error) = c.tool("wake", json!({}));
+        assert!(error && text.contains("登録"), "{text}");
+        rig.service
+            .set_wake_controller(Some(crate::session::fake_controller()))
+            .unwrap();
+        let (text, _) = c.tool("status", json!({}));
+        assert!(text.contains("\"available\":true"), "{text}");
+        let (text, error) = c.tool("wake", json!({ "unlock": true, "wait_seconds": 10 }));
+        assert!(!error && text.contains("\"state\": \"ready\""), "{text}");
+        assert!(text.contains("\"result\":\"answered\""), "{text}");
+        let (_, error) = c.tool("wake", json!({ "wait_seconds": 500 }));
+        assert!(error);
+
         // 無いツールと無いメソッドはプロトコルのエラー
         let r = c.request("tools/call", json!({ "name": "jump" }));
         assert_eq!(r["error"]["code"], INVALID_PARAMS);
@@ -779,7 +832,7 @@ mod tests {
 
         let r = c.modern("tools/list", json!({}));
         assert_eq!(r["result"]["resultType"], "complete");
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
         assert!(r["result"]["ttlMs"].is_u64(), "{}", r["result"]["ttlMs"]);
         assert_eq!(r["result"]["cacheScope"], "public");
         let r = c.modern("ping", json!({}));

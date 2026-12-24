@@ -234,6 +234,19 @@ pub fn text_block(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Resp
     ui.label(galley)
 }
 
+/// 左の操作欄の地に直接置く、控えめなボタン。
+pub fn side_button(ui: &mut Ui, text: &str, color: Color32, size: Vec2) -> Response {
+    let p = palette(ui);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = p.side_field;
+        widgets.hovered.weak_bg_fill = p.field_active;
+        let button = egui::Button::new(egui::RichText::new(text).color(color)).corner_radius(9.0);
+        ui.add_sized(size, button)
+    })
+    .inner
+}
+
 /// いちばん目立たせるボタン (接続)。
 pub fn primary_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
     let p = palette(ui);

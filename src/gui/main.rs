@@ -64,7 +64,7 @@ fn parse_args() -> Result<Args, String> {
         data_dir: None,
         demo: false,
         screenshot: None,
-        size: [1240.0, 760.0],
+        size: [1240.0, 910.0],
         zoom: 1.0,
     };
     let mut it = std::env::args().skip(1);

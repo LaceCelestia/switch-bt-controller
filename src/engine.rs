@@ -1,19 +1,22 @@
 //! Switch との接続を保つ本体。ドングルを初期化し、ペアリング・再接続・入力レポートの送信を回し続ける。
 //! コマンドライン版と画面付き版の両方がこれを使う。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::hci::{self, BdAddr};
-use crate::host::{Host, HostEvent};
+use crate::hci::{self, BdAddr, op};
+use crate::host::{ControllerInfo, Host, HostEvent, Transport};
 use crate::msg::{ConsoleMsg, Incoming, Msg};
-use crate::procon::{self, Kind, ProCon};
-use crate::storage::Pairing;
+use crate::notify::Notifier;
+use crate::procon::{self, Buttons, Kind, ProCon};
+use crate::setup::Link;
+use crate::storage::{Pairing, WakeController};
+use crate::wake::{self, Outcome, Timing};
 use crate::{console, setup, usb};
 
 /// 起動時の動作。
@@ -25,6 +28,11 @@ pub enum Start {
     Pair,
     /// ペアリング済みの Switch へ再接続する (情報が無ければエラー)
     Connect,
+    /// スリープ中の Switch 2 を起こしてから、ペアリング済みの相手として接続する。
+    /// unlock: 認識されたあと A を 1 回押して、ロック画面を閉じる
+    Wake { unlock: bool },
+    /// 起こすときにまねるコントローラーを探して登録する。Switch にはつながない
+    FindController,
 }
 
 /// 認識されたときに出す案内の種類。
@@ -38,6 +46,7 @@ pub enum Hints {
     Gui,
 }
 
+#[derive(Clone, Debug)]
 pub struct Options {
     pub kind: Kind,
     /// 使うドングルの VID:PID。None なら自動で選ぶ
@@ -45,6 +54,8 @@ pub struct Options {
     pub fw: Option<PathBuf>,
     pub fw_config: Option<PathBuf>,
     pub pairing_file: PathBuf,
+    /// スリープから起こすときにまねるコントローラーの保存先
+    pub wake_file: PathBuf,
     pub start: Start,
     pub hints: Hints,
 }
@@ -55,6 +66,10 @@ pub enum Phase {
     /// ドングルを初期化している
     #[default]
     Starting,
+    /// スリープ中の Switch 2 を起こしている
+    Waking,
+    /// 起こすときにまねるコントローラーを探している
+    Searching,
     /// 検出可能にして Switch からの接続を待っている
     Pairing,
     /// ペアリング済みの Switch へ接続を試みている
@@ -75,6 +90,22 @@ pub struct Status {
     pub switch: Option<BdAddr>,
     /// 今回の起動でペアリングした (Switch は「持ちかた/順番を変える」画面にいる)
     pub registering: bool,
+    /// 起こしてからつなぐときの、起動信号への反応。起こしていなければ None
+    pub wake: Option<Outcome>,
+}
+
+/// 状態を書き込む先と、書き込んだことを知らせる口 (画面付き版と API)。
+#[derive(Clone)]
+pub struct StatusSink {
+    pub status: Arc<Mutex<Status>>,
+    pub changed: Notifier,
+}
+
+impl StatusSink {
+    fn put(&self, status: Status) {
+        *self.status.lock().unwrap() = status;
+        self.changed.notify();
+    }
 }
 
 #[cfg(windows)]
@@ -141,40 +172,190 @@ enum Mode {
 }
 
 pub struct Engine {
+    opts: Options,
     kind: Kind,
     host: Host,
     procon: ProCon,
     mode: Mode,
     pairing: Option<Pairing>,
-    pairing_path: PathBuf,
     next_report: Instant,
     retry_at: Option<Instant>,
     attempts: u32,
     ready_announced: bool,
-    hints: Hints,
-    /// 状態の変化を書き込む先と、書き込んだことを知らせる関数 (画面付き版と API)
-    status: Option<StatusSink>,
+    /// ドングルの準備をしている間に届いた操作。動き始めたら、届いた順に反映する
+    deferred: Vec<ConsoleMsg>,
+    /// 起こしてからつないでいるときの、起動信号への反応
+    wake: Option<Outcome>,
+    /// ロック画面を閉じるために A を押しておく間 (始まり, 終わり)
+    unlock_press: Option<(Instant, Instant)>,
+    timing: Timing,
+    /// 状態の変化を書き込む先
+    sink: Option<StatusSink>,
     last_status: Status,
 }
 
-/// 状態を書き込む先と、書き込んだことを知らせる関数。
-type StatusSink = (Arc<Mutex<Status>>, Box<dyn Fn() + Send>);
+/// 動き続けるのをやめる理由。
+enum Exit {
+    Quit,
+    /// 起こしてからつなぎ直す
+    Wake {
+        unlock: bool,
+    },
+}
 
 const PAIR_GUIDE: &str = "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…";
+
+/// ペアリング済みの Switch の情報を読む。
+fn load_pairing(path: &Path) -> Result<Pairing> {
+    Pairing::load(path).ok_or_else(|| {
+        anyhow!("Switch とまだペアリングしていません。Switch を起こした状態で、先に普段の接続を済ませてください")
+    })
+}
+
+/// スリープから起こすのに必要な情報を集める。足りなければ、何をすればよいかをエラーで返す。
+pub fn wake_target(pairing_file: &Path, wake_file: &Path) -> Result<wake::Target> {
+    let pairing = load_pairing(pairing_file)?;
+    let controller = WakeController::load(wake_file).ok_or_else(|| {
+        anyhow!("起こすときに信号をまねるコントローラーが、まだ登録されていません。Switch 2 に登録してあるプロコン2 を、画面付き版の「スリープから起こす」か、コマンドの wake-setup で登録してください")
+    })?;
+    Ok(wake::Target {
+        controller,
+        switch: pairing.switch,
+    })
+}
+
+fn setup_options(opts: &Options) -> setup::Options {
+    setup::Options {
+        name: opts.kind.device_name(),
+        fw: opts.fw.clone(),
+        fw_config: opts.fw_config.clone(),
+        search_dirs: setup::default_search_dirs(),
+    }
+}
+
+/// ドングルを初期化する。
+/// 起こす途中で強制終了されたなどで、まねたアドレスのまま残っていたら、元に戻してから初期化し直す。
+fn init_dongle(link: &Link, opts: &Options, timing: &Timing) -> Result<ControllerInfo> {
+    let setup_opts = setup_options(opts);
+    let info = setup::init(link, &setup_opts)?;
+    let imitated = WakeController::load(&opts.wake_file).map(|c| c.addr);
+    if Some(info.addr) != imitated {
+        return Ok(info);
+    }
+    log::info!("ドングルに、前に起こしたときのアドレスが残っています。元に戻します");
+    wake::restore(link, timing)?;
+    let info = setup::init(link, &setup_opts)?;
+    if Some(info.addr) == imitated {
+        log::warn!(
+            "起こすときにまねるコントローラーとして、このドングル自身のアドレスが登録されています。登録し直してください"
+        );
+    }
+    Ok(info)
+}
+
+/// 起こすときにまねるコントローラーを、その信号を受信して探し、登録する。
+pub fn find_controller(
+    opts: &Options,
+    tx: Sender<Msg>,
+    rx: &Receiver<Msg>,
+    sink: Option<&StatusSink>,
+) -> Result<WakeController> {
+    // 足りないものがあれば、ドングルに触る前に知らせる
+    load_pairing(&opts.pairing_file)?;
+    let transport = usb::UsbTransport::open(opts.device, tx)?;
+    search_controller(&transport, opts, rx, sink, &Timing::default())
+}
+
+pub(crate) fn search_controller(
+    transport: &dyn Transport,
+    opts: &Options,
+    rx: &Receiver<Msg>,
+    sink: Option<&StatusSink>,
+    timing: &Timing,
+) -> Result<WakeController> {
+    let pairing = load_pairing(&opts.pairing_file)?;
+    let link = Link::new(transport, rx);
+    let found = init_dongle(&link, opts, timing).and_then(|info| {
+        if let Some(sink) = sink {
+            sink.put(Status {
+                phase: Phase::Searching,
+                adapter: Some(info.addr),
+                switch: Some(pairing.switch),
+                ..Status::default()
+            });
+        }
+        log::info!(
+            "Switch 2 をスリープにしてから、プロコン2 をドングルの近くに置いて、HOME ボタンを押してください ({} 秒以内)…",
+            timing.find_limit.as_secs()
+        );
+        wake::find_controller(&link, pairing.switch, timing)
+    });
+    let _ = transport.send_command(&hci::command(op::RESET, &[]));
+    let found = found?;
+    found.save(&opts.wake_file)?;
+    log::info!(
+        "{} を登録しました。スリープ中の Switch 2 を起こせます",
+        found.label()
+    );
+    Ok(found)
+}
 
 impl Engine {
     /// ドングルを開いて初期化し、接続を始められる状態にする。
     /// tx は USB の受信スレッドがメッセージを送る先、rx はその受け口。
-    pub fn start(opts: Options, tx: Sender<Msg>, rx: &Receiver<Msg>) -> Result<Engine> {
-        let kind = opts.kind;
+    pub fn start(
+        opts: Options,
+        tx: Sender<Msg>,
+        rx: &Receiver<Msg>,
+        sink: Option<StatusSink>,
+    ) -> Result<Engine> {
+        // 足りないものがあれば、ドングルに触る前に知らせる
+        if matches!(opts.start, Start::Wake { .. }) {
+            wake_target(&opts.pairing_file, &opts.wake_file)?;
+        }
         let transport = usb::UsbTransport::open(opts.device, tx)?;
-        let setup_opts = setup::Options {
-            name: kind.device_name(),
-            fw: opts.fw,
-            fw_config: opts.fw_config,
-            search_dirs: setup::default_search_dirs(),
+        Engine::prepare(Box::new(transport), opts, rx, sink, Timing::default())
+    }
+
+    /// 開いたドングルを初期化して、接続を始められる状態にする。
+    /// 起こしてからつなぐときは、先に起動信号を送る。
+    pub(crate) fn prepare(
+        transport: Box<dyn Transport>,
+        opts: Options,
+        rx: &Receiver<Msg>,
+        sink: Option<StatusSink>,
+        timing: Timing,
+    ) -> Result<Engine> {
+        let kind = opts.kind;
+        let put = |status: Status| {
+            if let Some(sink) = &sink {
+                sink.put(status);
+            }
         };
-        let info = setup::init(&transport, rx, &setup_opts)?;
+        let link = Link::new(transport.as_ref(), rx);
+        let mut outcome = None;
+        if matches!(opts.start, Start::Wake { .. }) {
+            let target = wake_target(&opts.pairing_file, &opts.wake_file)?;
+            put(Status {
+                phase: Phase::Waking,
+                switch: Some(target.switch),
+                ..Status::default()
+            });
+            log::info!("スリープ中の Switch 2 を起こします…");
+            let woke = wake::wake(&link, &setup_options(&opts), &target, &timing)
+                .context("Switch 2 を起こせませんでした")?;
+            if woke == Outcome::NoAnswer {
+                log::warn!(
+                    "起動信号に Switch が反応しませんでした。もう起きているかもしれないので、このままつなぎに行きます"
+                );
+            }
+            outcome = Some(woke);
+        }
+        put(Status {
+            wake: outcome,
+            ..Status::default()
+        });
+        let info = init_dongle(&link, &opts, &timing)?;
         log::info!(
             "ドングルを {} として初期化しました (アドレス {})",
             kind.device_name(),
@@ -182,22 +363,27 @@ impl Engine {
         );
 
         let mut pairing = Pairing::load(&opts.pairing_file);
+        let mut unpaired = "ペアリング情報がありません。先にペアリングしてください";
         if let Some(p) = pairing.as_ref().filter(|p| p.adapter != info.addr) {
             log::warn!(
                 "保存済みのペアリング情報は別のドングル ({}) のものなので使いません",
                 p.adapter
             );
+            unpaired = "保存済みのペアリング情報は、別のドングルのものです。このドングルでペアリングし直してください";
             pairing = None;
         }
         let mode = match (opts.start, &pairing) {
             (Start::Pair, _) | (Start::Auto, None) => Mode::Pair,
-            (Start::Connect, None) => {
-                bail!("ペアリング情報がありません。先にペアリングしてください")
-            }
+            (_, None) => bail!(unpaired),
             _ => Mode::Connect,
         };
 
-        let mut host = Host::new(Box::new(transport), info.clone());
+        let mut deferred = link.take_deferred();
+        if outcome.is_some() {
+            // 起こしている間に重ねて頼まれた分は、もう済んでいる
+            deferred.retain(|m| !matches!(m, ConsoleMsg::Wake { .. }));
+        }
+        let mut host = Host::new(transport, info.clone());
         host.product_id = kind.product_id();
         if let Some(p) = &pairing {
             host.set_link_key(p.switch, p.link_key);
@@ -208,20 +394,42 @@ impl Engine {
             procon: ProCon::new(kind, info.addr.to_be_bytes()),
             mode,
             pairing: if mode == Mode::Pair { None } else { pairing },
-            pairing_path: opts.pairing_file,
             next_report: Instant::now(),
             retry_at: None,
             attempts: 0,
             ready_announced: false,
-            hints: opts.hints,
-            status: None,
+            deferred,
+            wake: outcome,
+            unlock_press: None,
+            timing,
+            sink,
             last_status: Status::default(),
+            opts,
         })
     }
 
-    /// 状態が変わるたびに書き込む先と、そのとき呼ぶ関数を設定する。
-    pub fn set_status_sink(&mut self, sink: Arc<Mutex<Status>>, changed: Box<dyn Fn() + Send>) {
-        self.status = Some((sink, changed));
+    /// 起こしてからつなぎ直す。押しているボタンとスティックの位置は引き継ぐ。
+    fn wake_again(mut self, unlock: bool, rx: &Receiver<Msg>) -> Result<Engine> {
+        let inputs = (
+            self.procon.buttons,
+            self.procon.left_stick,
+            self.procon.right_stick,
+        );
+        let opts = Options {
+            start: Start::Wake { unlock },
+            ..self.opts
+        };
+        let transport = self.host.into_transport();
+        let mut engine = Engine::prepare(transport, opts, rx, self.sink, self.timing)?;
+        (
+            engine.procon.buttons,
+            engine.procon.left_stick,
+            engine.procon.right_stick,
+        ) = inputs;
+        // 起こす前に届いていて、まだ反映していない操作を先にする
+        self.deferred.append(&mut engine.deferred);
+        engine.deferred = self.deferred;
+        Ok(engine)
     }
 
     /// ドングルをリセットして止める。
@@ -246,18 +454,17 @@ impl Engine {
             adapter: Some(self.host.info.addr),
             switch: self.pairing.as_ref().map(|p| p.switch),
             registering: self.mode == Mode::Pair,
+            wake: self.wake,
         }
     }
 
     fn publish_status(&mut self) {
-        let Some((sink, changed)) = &self.status else {
-            return;
-        };
         let now = self.status();
-        if now != self.last_status {
-            *sink.lock().unwrap() = now.clone();
+        if let Some(sink) = &self.sink
+            && now != self.last_status
+        {
+            sink.put(now.clone());
             self.last_status = now;
-            changed();
         }
     }
 
@@ -302,10 +509,10 @@ impl Engine {
                     switch: peer,
                     link_key: key,
                 };
-                match p.save(&self.pairing_path) {
+                match p.save(&self.opts.pairing_file) {
                     Ok(()) => log::info!(
                         "ペアリング完了。情報を {} に保存しました",
-                        self.pairing_path.display()
+                        self.opts.pairing_file.display()
                     ),
                     Err(e) => log::warn!("ペアリングは完了しましたが保存に失敗しました: {e}"),
                 }
@@ -334,14 +541,14 @@ impl Engine {
                         .and_then(procon::player_number)
                         .map(|n| format!(" (プレイヤー {n})"))
                         .unwrap_or_default();
-                    match self.hints {
+                    match self.opts.hints {
                         Hints::Commands => log::info!(
                             "コントローラーとして認識されました{n}。コマンドを入力できます (help で一覧、play でキーボード・ゲームパッド操作、quit で終了)"
                         ),
                         _ => log::info!("コントローラーとして認識されました{n}"),
                     }
                     if self.mode == Mode::Pair {
-                        let hint = match (self.kind, self.hints) {
+                        let hint = match (self.kind, self.opts.hints) {
                             (Kind::Pro, Hints::Commands) => {
                                 "まず `l r` で L+R を押し、`a` で画面を閉じてください"
                             }
@@ -362,6 +569,7 @@ impl Engine {
                         };
                         log::info!("「持ちかた/順番を変える」画面では、{hint}");
                     }
+                    self.schedule_unlock(now);
                 }
             }
             HostEvent::Control(data) => log::debug!("HID Control: {:02X?}", data),
@@ -387,8 +595,12 @@ impl Engine {
                     "切断されました: {} (0x{reason:02X})",
                     hci::status_name(reason)
                 );
-                self.ready_announced = false;
+                if std::mem::take(&mut self.ready_announced) {
+                    // 起こしてつなぐのは、もう済んでいる
+                    self.wake = None;
+                }
                 console::READY.store(false, Ordering::Relaxed);
+                self.unlock_press = None;
                 self.reset_procon();
                 if self.pairing.is_some() {
                     // 一度ペアリングできていれば、以後はこちらから再接続する
@@ -418,7 +630,50 @@ impl Engine {
         ) = (buttons, l, r);
     }
 
-    fn on_console(&mut self, m: ConsoleMsg) -> bool {
+    /// 起こしてつないだときに頼まれていれば、ロック画面を閉じるために A を 1 回だけ押す用意をする。
+    fn schedule_unlock(&mut self, now: Instant) {
+        let Start::Wake { unlock: true } = self.opts.start else {
+            return;
+        };
+        // つなぎ直したときに、もう一度押さないようにする
+        self.opts.start = Start::Connect;
+        if self.wake != Some(Outcome::Answered) {
+            // 初めから起きていたのなら、A はゲームに届いてしまう
+            log::info!("起動信号への反応が無かったので、ロック画面を閉じる A は押しません");
+            return;
+        }
+        let from = now + self.timing.unlock_delay;
+        self.unlock_press = Some((from, from + Duration::from_millis(console::TAP_MS)));
+    }
+
+    /// Switch へ送る入力レポート。ロック画面を閉じる A は、手元の入力に重ねる。
+    fn input_report(&mut self, now: Instant) -> Vec<u8> {
+        let held = self.procon.buttons;
+        match self.unlock_press {
+            Some((_, until)) if now >= until => {
+                self.unlock_press = None;
+                log::info!("ロック画面を閉じるために、A を 1 回押しました");
+            }
+            Some((from, _)) if now >= from => {
+                // A の無い Joy-Con (L) では、横持ちで A の位置に来る下ボタン
+                let name = if self.kind == Kind::JoyConL {
+                    "down"
+                } else {
+                    "a"
+                };
+                if let Ok(a) = Buttons::lookup(name, self.kind) {
+                    self.procon.buttons.insert(a);
+                }
+            }
+            _ => {}
+        }
+        let report = self.procon.input_report();
+        self.procon.buttons = held;
+        report
+    }
+
+    /// 操作を反映する。動き続けるのをやめる操作なら、その理由を返す。
+    fn on_console(&mut self, m: ConsoleMsg) -> Option<Exit> {
         match m {
             ConsoleMsg::Press(b) => self.procon.buttons.insert(b),
             ConsoleMsg::Release(b) => self.procon.buttons.remove(b),
@@ -432,9 +687,19 @@ impl Engine {
             }
             ConsoleMsg::Stick { .. } => {}
             ConsoleMsg::Status => self.print_status(),
-            ConsoleMsg::Quit => return false,
+            ConsoleMsg::Wake { unlock } => {
+                if self.host.is_connected() {
+                    log::info!("Switch とつながっているので、起こす必要はありません");
+                } else {
+                    match wake_target(&self.opts.pairing_file, &self.opts.wake_file) {
+                        Ok(_) => return Some(Exit::Wake { unlock }),
+                        Err(e) => log::warn!("{e:#}"),
+                    }
+                }
+            }
+            ConsoleMsg::Quit => return Some(Exit::Quit),
         }
-        true
+        None
     }
 
     pub fn print_status(&self) {
@@ -485,9 +750,33 @@ impl Engine {
         }
     }
 
-    pub fn run(&mut self, rx: &Receiver<Msg>) -> Result<()> {
+    /// 終了を頼まれるまで動かし続け、最後にドングルをリセットする。
+    pub fn run(mut self, rx: &Receiver<Msg>) -> Result<()> {
+        loop {
+            match self.keep_connected(rx) {
+                Ok(Exit::Quit) => {
+                    self.shutdown();
+                    return Ok(());
+                }
+                Ok(Exit::Wake { unlock }) => self = self.wake_again(unlock, rx)?,
+                Err(e) => {
+                    self.shutdown();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn keep_connected(&mut self, rx: &Receiver<Msg>) -> Result<Exit> {
         self.begin();
         self.publish_status();
+        let mut deferred = std::mem::take(&mut self.deferred).into_iter();
+        while let Some(m) = deferred.next() {
+            if let Some(exit) = self.on_console(m) {
+                self.deferred = deferred.collect();
+                return Ok(exit);
+            }
+        }
         loop {
             let now = Instant::now();
             let mut deadline = now + Duration::from_millis(500);
@@ -501,12 +790,14 @@ impl Engine {
                 Ok(Msg::Hci(Incoming::Event(e))) => self.host.on_event(&e),
                 Ok(Msg::Hci(Incoming::Acl(a))) => self.host.on_acl(&a),
                 Ok(Msg::Hci(Incoming::Error(s))) => bail!(s),
-                Ok(Msg::Console(m)) => {
-                    if !self.on_console(m) {
+                Ok(Msg::Console(m)) => match self.on_console(m) {
+                    Some(Exit::Quit) => {
                         self.hang_up(rx);
-                        return Ok(());
+                        return Ok(Exit::Quit);
                     }
-                }
+                    Some(exit) => return Ok(exit),
+                    None => {}
+                },
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("受信スレッドが終了しました"),
             }
@@ -519,7 +810,7 @@ impl Engine {
             }
             let now = Instant::now();
             if self.host.hid_open() && now >= self.next_report {
-                let report = self.procon.input_report();
+                let report = self.input_report(now);
                 self.host.send_interrupt(&report, true);
                 self.next_report = now + self.procon.report_interval();
             }

@@ -53,6 +53,8 @@ pub struct Settings {
     pub api: bool,
     /// その受付に使うポート番号
     pub api_port: u16,
+    /// スリープから起こしたあと、A を 1 回押してロック画面を閉じる
+    pub wake_unlock: bool,
     pub theme: ThemeChoice,
     /// ログの欄を開いておく
     pub log_open: bool,
@@ -66,6 +68,7 @@ impl Default for Settings {
             background_keys: false,
             api: false,
             api_port: api::DEFAULT_PORT,
+            wake_unlock: false,
             theme: ThemeChoice::Auto,
             log_open: false,
         }
@@ -86,6 +89,7 @@ impl Settings {
                 "background-keys" => s.background_keys = value == "1",
                 "api" => s.api = value == "1",
                 "api-port" => s.api_port = value.parse().unwrap_or(s.api_port),
+                "wake-unlock" => s.wake_unlock = value == "1",
                 "theme" => s.theme = ThemeChoice::parse(value).unwrap_or(s.theme),
                 "log" => s.log_open = value == "1",
                 _ => {}
@@ -96,7 +100,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "controller = {}\ndevice = {}\nbackground-keys = {}\napi = {}\napi-port = {}\ntheme = {}\nlog = {}\n",
+            "controller = {}\ndevice = {}\nbackground-keys = {}\napi = {}\napi-port = {}\nwake-unlock = {}\ntheme = {}\nlog = {}\n",
             self.kind.slug(),
             match self.device {
                 Some((v, p)) => format!("{v:04X}:{p:04X}"),
@@ -105,6 +109,7 @@ impl Settings {
             self.background_keys as u8,
             self.api as u8,
             self.api_port,
+            self.wake_unlock as u8,
             self.theme.slug(),
             self.log_open as u8,
         )
@@ -141,6 +146,7 @@ mod tests {
                 background_keys: true,
                 api: true,
                 api_port: 40000,
+                wake_unlock: true,
                 theme: ThemeChoice::Light,
                 log_open: true,
             },

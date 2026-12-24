@@ -22,6 +22,11 @@ pub enum ConsoleMsg {
         y: u16,
     },
     Status,
+    /// ペアリング済みの Switch を起こしてから、つなぎ直す (つながっていないときだけ)。
+    /// unlock: つながったあと A を 1 回押して、ロック画面を閉じる
+    Wake {
+        unlock: bool,
+    },
     Quit,
 }
 

@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::engine::{Engine, Options, Phase, Start, Status};
+use crate::engine::{self, Engine, Options, Phase, Start, Status, StatusSink};
 use crate::msg::{ConsoleMsg, Msg};
 use crate::notify::Notifier;
+use crate::storage::WakeController;
+use crate::wake::{NotRestored, Outcome};
 
 /// 動いている接続。
 pub struct Session {
@@ -64,10 +66,15 @@ impl Session {
             .name(name.into())
             .spawn(move || {
                 // body が返った時点でドングルは閉じている (Engine は body の中で破棄される)
-                let outcome = body(tx, &rx, status, &stop);
-                if let Err(e) = &outcome
-                    && !stop.load(Ordering::Relaxed)
-                {
+                let outcome = match body(tx, &rx, status, &stop) {
+                    // 止めるよう頼まれたので途中でやめた。ただし、ドングルを元に戻せていないことは知らせる
+                    Err(e) if stop.load(Ordering::Relaxed) && !e.is::<NotRestored>() => {
+                        log::debug!("途中でやめました: {e:#}");
+                        Ok(())
+                    }
+                    other => other,
+                };
+                if let Err(e) = &outcome {
                     log::error!("{e:#}");
                 }
                 log::logger().flush();
@@ -83,20 +90,27 @@ impl Session {
 /// 状態が変わるたびに、渡された `Notifier` で知らせる。
 pub type Starter = Box<dyn FnMut(Options, Notifier) -> Session + Send>;
 
-/// 本物: ドングルを開いて Switch とつなぐ。
+/// 本物: ドングルを開いて Switch とつなぐ (または、起こすときにまねるコントローラーを探す)。
 pub fn real(opts: Options, notifier: Notifier) -> Session {
     let changed = notifier.clone();
     Session::spawn("engine", notifier, move |tx, rx, status, stop| {
-        let mut engine = Engine::start(opts, tx, rx)?;
+        let sink = StatusSink { status, changed };
+        if opts.start == Start::FindController {
+            engine::find_controller(&opts, tx, rx, Some(&sink))?;
+            return Ok(());
+        }
+        let mut engine = Engine::start(opts, tx, rx, Some(sink))?;
         if stop.load(Ordering::Relaxed) {
             engine.shutdown();
             return Ok(());
         }
-        engine.set_status_sink(status, Box::new(move || changed.notify()));
-        let result = engine.run(rx);
-        engine.shutdown();
-        result
+        engine.run(rx)
     })
+}
+
+/// 偽物が見つけるコントローラー (架空のアドレス)。
+pub fn fake_controller() -> WakeController {
+    WakeController::from_address("11:22:33:44:55:66").expect("address")
 }
 
 /// 偽物: ドングルも Switch も無しで、接続の進み方だけをまねる (画面の確認とテスト用)。
@@ -107,58 +121,85 @@ pub fn fake(
     step: Duration,
     received: Arc<Mutex<Vec<ConsoleMsg>>>,
 ) -> Session {
+    /// 進み具合の 1 段階と、そのときに出す案内
+    type Step = (Phase, Option<Outcome>, &'static str);
+
+    fn steps(start: Start, registering: bool) -> Vec<Step> {
+        if start == Start::FindController {
+            return vec![(
+                Phase::Searching,
+                None,
+                "Switch 2 をスリープにしてから、プロコン2 をドングルの近くに置いて、HOME ボタンを押してください…",
+            )];
+        }
+        let mut steps = Vec::new();
+        let mut wake = None;
+        if matches!(start, Start::Wake { .. }) {
+            steps.push((Phase::Waking, None, "スリープ中の Switch 2 を起こします…"));
+            wake = Some(Outcome::Answered);
+        }
+        steps.push(if registering {
+            (
+                Phase::Pairing,
+                wake,
+                "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…",
+            )
+        } else {
+            (Phase::Connecting, wake, "Switch へ接続しています…")
+        });
+        steps.push((
+            Phase::Handshake,
+            wake,
+            "HID チャンネルが開きました。Switch の応答を待っています…",
+        ));
+        steps.push((
+            Phase::Ready { player: Some(1) },
+            wake,
+            "コントローラーとして認識されました (プレイヤー 1)",
+        ));
+        steps
+    }
+
     let changed = notifier.clone();
     Session::spawn("fake-engine", notifier, move |_tx, rx, status, stop| {
-        let set = |phase: Phase, registering: bool| {
-            {
-                let mut s = status.lock().unwrap();
-                s.phase = phase;
-                s.registering = registering;
-            }
-            changed.notify();
-        };
-        let registering = opts.start == Start::Pair || !opts.pairing_file.exists();
-        let script: [(Phase, &str); 3] = [
-            (
-                if registering {
-                    Phase::Pairing
-                } else {
-                    Phase::Connecting
-                },
-                if registering {
-                    "Switch の HOME メニューで「コントローラー」→「持ちかた/順番を変える」を開いてください。\n接続を待っています…"
-                } else {
-                    "Switch へ接続しています…"
-                },
-            ),
-            (
-                Phase::Handshake,
-                "HID チャンネルが開きました。Switch の応答を待っています…",
-            ),
-            (
-                Phase::Ready { player: Some(1) },
-                "コントローラーとして認識されました (プレイヤー 1)",
-            ),
-        ];
+        let mut start = opts.start;
+        let registering = start == Start::Pair || !opts.pairing_file.exists();
+        let mut script = steps(start, registering).into_iter();
         log::info!("(動作確認用の偽の接続です。ドングルは使いません)");
         let mut next = Instant::now() + step;
-        let mut at = 0;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Msg::Console(ConsoleMsg::Quit)) => return Ok(()),
+                Ok(Msg::Console(ConsoleMsg::Wake { unlock })) => {
+                    start = Start::Wake { unlock };
+                    script = steps(start, false).into_iter();
+                    next = Instant::now();
+                }
                 Ok(Msg::Console(m)) => received.lock().unwrap().push(m),
                 Ok(Msg::Hci(_)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
-            if at < script.len() && Instant::now() >= next {
-                let (phase, text) = script[at].clone();
-                set(phase, registering);
+            if Instant::now() < next {
+                continue;
+            }
+            if let Some((phase, wake, text)) = script.next() {
+                {
+                    let mut s = status.lock().unwrap();
+                    s.phase = phase;
+                    s.registering = registering;
+                    s.wake = wake;
+                }
+                changed.notify();
                 log::info!("{text}");
-                at += 1;
                 next = Instant::now() + step;
+            } else if start == Start::FindController {
+                let found = fake_controller();
+                found.save(&opts.wake_file)?;
+                log::info!("{} を登録しました", found.label());
+                return Ok(());
             }
         }
     })

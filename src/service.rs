@@ -10,18 +10,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::console::Action;
-use crate::engine::{Hints, Options, Phase, Start, Status};
+use crate::engine::{self, Hints, Options, Phase, Start, Status};
 use crate::files;
 use crate::mapping::Mapping;
 use crate::mixer::{Remote, Shared};
+use crate::msg::{ConsoleMsg, Msg};
 use crate::notify::Notifier;
 use crate::procon::Kind;
 use crate::session::{Session, Starter};
+use crate::storage::WakeController;
 use crate::usb;
 
 /// スクリプトの `waitready` が待つ長さの上限
 const WAIT_READY_LIMIT: Duration = Duration::from_secs(180);
 const STOPPED: &str = "中止されました";
+/// 終了するときに、切断を待つ長さの上限
+const CLOSE_LIMIT: Duration = Duration::from_millis(1500);
+/// 起こしている途中で終了するときに、ドングルを元のアドレスに戻し終わるのを待つ長さの上限。
+/// Windows は、ウィンドウを閉じてから約 5 秒でプロセスを止めるので、それより短くする
+const RESTORE_LIMIT: Duration = Duration::from_millis(4500);
 
 /// 見つかった Bluetooth USB デバイス。
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +126,8 @@ pub struct Config {
     pub fw_config: Option<PathBuf>,
     /// ペアリング情報の保存先。None なら base の下の既定の場所
     pub pairing_file: Option<PathBuf>,
+    /// 起こすときにまねるコントローラーの保存先。None なら base の下の既定の場所
+    pub wake_file: Option<PathBuf>,
     pub hints: Hints,
     /// キーボードとゲームパッドを読む (画面付き版)。API だけで操作するなら false
     pub local_input: bool,
@@ -133,6 +142,7 @@ impl Config {
             fw: None,
             fw_config: None,
             pairing_file: None,
+            wake_file: None,
             hints: Hints::Gui,
             local_input: true,
         }
@@ -152,6 +162,8 @@ pub struct Snapshot {
     pub stopping: bool,
     /// ペアリング済みの Switch がある
     pub paired: bool,
+    /// スリープから起こすときにまねるコントローラー。登録していなければ None
+    pub wake_controller: Option<WakeController>,
     /// 接続まわりのエラー
     pub error: Option<String>,
     /// 割り当てファイルまわりの知らせ
@@ -172,6 +184,11 @@ impl Snapshot {
         !self.stopping && matches!(self.phase(), Some(Phase::Ready { .. }))
     }
 
+    /// スリープ中の Switch 2 を起こす用意ができているか。
+    pub fn can_wake(&self) -> bool {
+        self.paired && self.wake_controller.is_some()
+    }
+
     /// 「持ちかた/順番を変える」の画面で、登録のためのボタンを押す場面か。
     pub fn registering(&self) -> bool {
         self.is_ready() && self.status.as_ref().is_some_and(|s| s.registering)
@@ -185,6 +202,8 @@ impl Snapshot {
         match self.phase() {
             None => "idle",
             Some(Phase::Starting) => "starting",
+            Some(Phase::Waking) => "waking",
+            Some(Phase::Searching) => "searching",
             Some(Phase::Pairing) => "pairing",
             Some(Phase::Connecting) => "connecting",
             Some(Phase::Handshake) => "handshake",
@@ -200,6 +219,8 @@ impl Snapshot {
         match self.phase() {
             None => "未接続".to_string(),
             Some(Phase::Starting) => "ドングルを準備しています…".to_string(),
+            Some(Phase::Waking) => "Switch 2 を起こしています…".to_string(),
+            Some(Phase::Searching) => "プロコン2 を探しています…".to_string(),
             Some(Phase::Pairing) => "Switch からの接続を待っています".to_string(),
             Some(Phase::Connecting) => "Switch へ接続しています…".to_string(),
             Some(Phase::Handshake) => "Switch とやり取りしています…".to_string(),
@@ -227,6 +248,7 @@ struct Inner {
     session: Option<Session>,
     stopping: bool,
     paired: bool,
+    wake_controller: Option<WakeController>,
     error: Option<String>,
     map_notice: Option<String>,
 }
@@ -236,6 +258,7 @@ pub struct Service {
     fw: Option<PathBuf>,
     fw_config: Option<PathBuf>,
     pairing_file: Option<PathBuf>,
+    wake_file: Option<PathBuf>,
     hints: Hints,
     shared: Arc<Mutex<Shared>>,
     inner: Mutex<Inner>,
@@ -260,6 +283,7 @@ impl Service {
             fw: config.fw,
             fw_config: config.fw_config,
             pairing_file: config.pairing_file,
+            wake_file: config.wake_file,
             hints: config.hints,
             shared: Arc::new(Mutex::new(shared)),
             inner: Mutex::new(Inner {
@@ -271,6 +295,7 @@ impl Service {
                 session: None,
                 stopping: false,
                 paired: false,
+                wake_controller: None,
                 error: None,
                 map_notice: None,
             }),
@@ -316,8 +341,20 @@ impl Service {
             .unwrap_or_else(|| files::pairing_path(&self.base, kind))
     }
 
+    fn wake_path(&self) -> PathBuf {
+        self.wake_file
+            .clone()
+            .unwrap_or_else(|| files::wake_path(&self.base))
+    }
+
     pub fn mapping_path(&self) -> PathBuf {
         files::mapping_path(&self.base, self.kind())
+    }
+
+    /// ペアリング済みか、起こすときのコントローラーを登録してあるかを、ファイルから調べ直す。
+    fn check_files(&self, inner: &mut Inner) {
+        inner.paired = self.pairing_path(inner.kind).exists();
+        inner.wake_controller = WakeController::load(&self.wake_path());
     }
 
     /// 今のコントローラーの割り当てファイルを読み込む。
@@ -340,7 +377,7 @@ impl Service {
             ),
         };
         inner.map_notice = notice;
-        inner.paired = self.pairing_path(kind).exists();
+        self.check_files(inner);
         let mut sh = self.shared.lock().unwrap();
         sh.mapping = mapping;
         sh.mapping_gen += 1;
@@ -365,12 +402,12 @@ impl Service {
         let Some(result) = inner.session.as_ref().and_then(Session::finished) else {
             return;
         };
-        if let (Err(e), false) = (result, inner.stopping) {
+        if let Err(e) = result {
             inner.error = Some(e);
         }
         inner.session = None;
         inner.stopping = false;
-        inner.paired = self.pairing_path(inner.kind).exists();
+        self.check_files(inner);
         let mut sh = self.shared.lock().unwrap();
         sh.engine = None;
         sh.wake();
@@ -386,6 +423,7 @@ impl Service {
             status: inner.session.as_ref().map(Session::status),
             stopping: inner.stopping,
             paired: inner.paired,
+            wake_controller: inner.wake_controller,
             error: inner.error.clone(),
             map_notice: inner.map_notice.clone(),
         }
@@ -453,6 +491,7 @@ impl Service {
                 fw: self.fw.clone(),
                 fw_config: self.fw_config.clone(),
                 pairing_file: self.pairing_path(kind),
+                wake_file: self.wake_path(),
                 start,
                 hints: self.hints,
             },
@@ -467,6 +506,63 @@ impl Service {
         inner.session = Some(session);
         inner.stopping = false;
         drop(inner);
+        self.notifier.notify();
+        Ok(())
+    }
+
+    /// スリープ中の Switch 2 を起こして、つなぐ。つなぎに行っている途中なら、起こしてからつなぎ直す。
+    /// もうつながっているか、起こしている途中なら、何もしない。
+    /// unlock: つながったあと A を 1 回押して、ロック画面を閉じる
+    pub fn wake(&self, unlock: bool) -> Result<(), String> {
+        let mut inner = self.lock();
+        self.poll(&mut inner);
+        engine::wake_target(&self.pairing_path(inner.kind), &self.wake_path())
+            .map_err(|e| format!("{e:#}"))?;
+        let Some(session) = &inner.session else {
+            drop(inner);
+            return self.connect(Start::Wake { unlock });
+        };
+        if inner.stopping {
+            return Err("切断しているところです。終わってからやり直してください".to_string());
+        }
+        match session.status().phase {
+            Phase::Waking | Phase::Handshake | Phase::Ready { .. } => Ok(()),
+            Phase::Starting | Phase::Connecting => {
+                let _ = session.tx.send(Msg::Console(ConsoleMsg::Wake { unlock }));
+                Ok(())
+            }
+            Phase::Pairing | Phase::Searching => Err(
+                "ペアリングの途中か、コントローラーを探しているところです。先に切断 (中止) してください"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// 起こすときにまねるコントローラーを探して登録する (そのコントローラーの HOME を押してもらう)。
+    /// 終わったかどうかは `snapshot` で分かる。
+    pub fn find_controller(&self) -> Result<(), String> {
+        if !self.snapshot().paired {
+            return Err(
+                "先に普段の接続を済ませてください (起こす相手の Switch を、ペアリングの情報から選びます)"
+                    .to_string(),
+            );
+        }
+        self.connect(Start::FindController)
+    }
+
+    /// 起こすときにまねるコントローラーを登録する。None なら登録を消す。
+    pub fn set_wake_controller(&self, controller: Option<WakeController>) -> Result<(), String> {
+        let path = self.wake_path();
+        match controller {
+            Some(c) => c.save(&path).map_err(|e| format!("{e:#}"))?,
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{} を消せません: {e}", path.display()));
+                }
+                _ => {}
+            },
+        }
+        self.check_files(&mut self.lock());
         self.notifier.notify();
         Ok(())
     }
@@ -495,8 +591,14 @@ impl Service {
             inner.session.take()
         };
         if let Some(session) = session {
+            // 起こしている途中なら、ドングルを元のアドレスに戻し終わるまで待つ
+            let limit = if session.status().phase == Phase::Waking {
+                RESTORE_LIMIT
+            } else {
+                CLOSE_LIMIT
+            };
             session.request_stop();
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            let deadline = Instant::now() + limit;
             while session.finished().is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -681,10 +783,13 @@ pub(crate) mod testing {
     use std::time::Duration;
 
     use super::{Config, DeviceEntry, Service};
+    use crate::files;
+    use crate::hci::BdAddr;
     use crate::mixer;
     use crate::msg::ConsoleMsg;
     use crate::procon::Kind;
     use crate::session;
+    use crate::storage::Pairing;
 
     pub struct Rig {
         pub service: Arc<Service>,
@@ -705,6 +810,11 @@ pub(crate) mod testing {
     impl Rig {
         /// 画面無し (キーボードとゲームパッドは読まない) の構成で始める。
         pub fn new(name: &str, devices: Vec<DeviceEntry>) -> Rig {
+            Rig::with_step(name, devices, Duration::from_millis(5))
+        }
+
+        /// step: 偽の接続が 1 段階進むのに掛かる時間
+        pub fn with_step(name: &str, devices: Vec<DeviceEntry>, step: Duration) -> Rig {
             let dir = std::env::temp_dir().join(format!("sbc-svc-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -714,9 +824,7 @@ pub(crate) mod testing {
             config.local_input = false;
             let service = Service::new(
                 config,
-                Box::new(move |opts, notifier| {
-                    session::fake(opts, notifier, Duration::from_millis(5), sink.clone())
-                }),
+                Box::new(move |opts, notifier| session::fake(opts, notifier, step, sink.clone())),
                 Box::new(move || Ok(devices.clone())),
             );
             let input = mixer::spawn(service.shared(), None);
@@ -726,6 +834,18 @@ pub(crate) mod testing {
                 dir,
                 input: Some(input),
             }
+        }
+
+        /// ペアリング済みにする (架空のアドレスとリンクキー)。
+        pub fn pair(&self) {
+            Pairing {
+                adapter: BdAddr::parse("00:1A:7D:DA:71:13").unwrap(),
+                switch: BdAddr::parse("98:B6:E9:12:34:56").unwrap(),
+                link_key: [0x5A; 16],
+            }
+            .save(&files::pairing_path(&self.dir, self.service.kind()))
+            .unwrap();
+            self.service.check_files(&mut self.service.lock());
         }
 
         /// 偽の接続に届いたボタンの状態を、読みやすい文字列で取り出す。
@@ -758,6 +878,7 @@ mod tests {
     use super::testing::{Rig, dongle};
     use super::*;
     use crate::console::parse_script;
+    use crate::session;
 
     fn actions(script: &str) -> Vec<Action> {
         parse_script(script, Kind::Pro).unwrap()
@@ -888,6 +1009,84 @@ mod tests {
         // waitready で始まるスクリプトは、接続していなければすぐエラーになる
         let e = rig.service.run(&actions("waitready; a")).unwrap_err();
         assert!(e.contains("接続していません"), "{e}");
+    }
+
+    /// 接続が終わる (未接続に戻る) まで待つ。
+    fn wait_idle(service: &Service) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = service.snapshot();
+            if snapshot.status.is_none() {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn waking_needs_a_pairing_and_a_registered_controller() {
+        let rig = Rig::new("wake", vec![dongle()]);
+        let service = &rig.service;
+        let limit = Duration::from_secs(10);
+
+        // 足りないものを、順に案内する
+        assert!(!service.snapshot().can_wake());
+        assert!(service.wake(false).unwrap_err().contains("ペアリング"));
+        assert!(service.find_controller().unwrap_err().contains("接続"));
+        rig.pair();
+        assert!(!service.snapshot().can_wake());
+        assert!(service.wake(false).unwrap_err().contains("登録"));
+        assert!(service.snapshot().status.is_none(), "始めていない");
+
+        // 探すと登録される。Switch にはつながらない
+        service.find_controller().unwrap();
+        let snapshot = wait_idle(service);
+        assert_eq!(snapshot.error, None);
+        assert_eq!(snapshot.wake_controller, Some(session::fake_controller()));
+        assert!(snapshot.can_wake());
+
+        service.wake(true).unwrap();
+        service.wait_ready(limit, &never).unwrap();
+        let status = service.snapshot().status.unwrap();
+        assert_eq!(status.wake, Some(crate::wake::Outcome::Answered));
+        assert!(!status.registering, "ペアリングし直しではない");
+        // もうつながっているときに頼まれても、そのまま
+        service.wake(true).unwrap();
+        assert!(service.is_ready());
+        service.disconnect();
+        wait_idle(service);
+
+        // 登録を消すと、起こせなくなる。2 回消しても困らない
+        service.set_wake_controller(None).unwrap();
+        service.set_wake_controller(None).unwrap();
+        assert!(!service.snapshot().can_wake());
+        assert!(service.wake(false).is_err());
+    }
+
+    #[test]
+    fn waking_can_start_while_connecting() {
+        let rig = Rig::with_step("wake-later", vec![dongle()], Duration::from_millis(400));
+        let service = &rig.service;
+        rig.pair();
+        service
+            .set_wake_controller(Some(session::fake_controller()))
+            .unwrap();
+        service.connect(Start::Auto).unwrap();
+        let wait = |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while service.snapshot().state_name() != name {
+                assert!(Instant::now() < deadline, "{name}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait("connecting");
+        service.wake(false).unwrap();
+        wait("waking");
+        // 重ねて頼まれても困らない
+        service.wake(false).unwrap();
+        // 探すのは、接続を終えてから
+        assert!(service.find_controller().is_err());
     }
 
     #[test]

@@ -8,6 +8,8 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 
+use switch_bt_controller::files;
+use switch_bt_controller::hci::BdAddr;
 use switch_bt_controller::http::{self, CallError};
 use switch_bt_controller::logger::LogLines;
 use switch_bt_controller::mapping::{Inputs, JoySnapshot, Mapping};
@@ -16,6 +18,7 @@ use switch_bt_controller::msg::ConsoleMsg;
 use switch_bt_controller::procon::{Buttons, Kind};
 use switch_bt_controller::service::{DeviceEntry, choose_device};
 use switch_bt_controller::session;
+use switch_bt_controller::storage::{Pairing, WakeController};
 
 use crate::app::{GuiApp, RepaintBell};
 
@@ -55,15 +58,29 @@ impl Fixture {
         }
     }
 
+    /// ペアリング済みにする (架空のアドレスとリンクキー)。
+    fn pair(&self) {
+        Pairing {
+            adapter: BdAddr::parse("00:1A:7D:DA:71:13").unwrap(),
+            switch: BdAddr::parse("98:B6:E9:12:34:56").unwrap(),
+            link_key: [0x5A; 16],
+        }
+        .save(&files::pairing_path(&self.dir, Kind::Pro))
+        .unwrap();
+    }
+
     fn app(&self, devices: Vec<DeviceEntry>) -> GuiApp {
+        self.app_with_step(devices, Duration::ZERO)
+    }
+
+    /// step: 偽の接続が 1 段階進むのに掛かる時間
+    fn app_with_step(&self, devices: Vec<DeviceEntry>, step: Duration) -> GuiApp {
         *self.devices.lock().unwrap() = devices;
         let (received, devices) = (self.received.clone(), self.devices.clone());
         GuiApp::new(
             self.dir.clone(),
             LogLines::default(),
-            Box::new(move |opts, notifier| {
-                session::fake(opts, notifier, Duration::ZERO, received.clone())
-            }),
+            Box::new(move |opts, notifier| session::fake(opts, notifier, step, received.clone())),
             Box::new(move || Ok(devices.lock().unwrap().clone())),
         )
     }
@@ -211,6 +228,106 @@ fn connect_press_buttons_and_disconnect() {
     });
     h.state_mut().shutdown();
     input.join().unwrap();
+}
+
+#[test]
+fn a_sleeping_console_can_be_woken_from_the_window() {
+    const TITLE: &str = "スリープから起こす (Switch 2)";
+    const WAKE: &str = "スリープから起こして接続";
+    // ペアリングするまでは、起こす準備の欄を出さない
+    let fx = Fixture::new("wake");
+    let h = harness(fx.app(vec![dongle(true)]));
+    assert!(h.query_by_label(TITLE).is_none());
+    drop(h);
+
+    fx.pair();
+    let mut h = harness(fx.app(vec![dongle(true)]));
+    h.get_by_label(TITLE);
+    assert!(h.query_by_label(WAKE).is_none(), "登録するまでは起こせない");
+    click(&mut h, "プロコン2 を探して登録");
+    wait_for(&mut h, "見つかって登録される", |h| {
+        h.query_by_label("プロコン2 (末尾 55:66)").is_some() && h.query_by_label("未接続").is_some()
+    });
+
+    // ロック画面を閉じるかどうかは、設定に残る
+    assert!(fx.settings().is_empty() || fx.settings().contains("wake-unlock = 0"));
+    click(&mut h, "起こしたあと A を 1 回押してロック画面を閉じる");
+    assert!(fx.settings().contains("wake-unlock = 1"));
+
+    click(&mut h, WAKE);
+    wait_for(&mut h, "起きて認識される", |h| {
+        h.query_by_label("接続中 (プレイヤー 1)").is_some()
+    });
+    click(&mut h, "切断");
+    wait_for(&mut h, "切断される", |h| {
+        h.query_by_label("未接続").is_some()
+    });
+
+    // 登録を消して、コピーしたアドレスで登録し直す
+    click(&mut h, "登録を消す");
+    assert!(h.query_by_label(WAKE).is_none());
+    let file = files::wake_path(&fx.dir);
+    assert!(!file.exists());
+    h.state_mut().paste = || Some("こんにちは".to_string());
+    click(&mut h, "コピーしたアドレスで登録");
+    h.get_by_label_contains("クリップボードにアドレスがありません");
+    assert!(!file.exists());
+    h.state_mut().paste = || Some(" aa-bb-cc-dd-ee-f0\r\n".to_string());
+    click(&mut h, "コピーしたアドレスで登録");
+    h.get_by_label("プロコン2 (末尾 EE:F0)");
+    assert!(
+        h.query_by_label_contains("クリップボードにアドレスがありません")
+            .is_none()
+    );
+    assert_eq!(
+        WakeController::load(&file),
+        WakeController::from_address("AA:BB:CC:DD:EE:F0")
+    );
+    h.get_by_label(WAKE);
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn waking_and_searching_can_be_stopped() {
+    let fx = Fixture::new("wake-steps");
+    fx.pair();
+    let mut h = harness(fx.app_with_step(vec![dongle(true)], Duration::from_millis(300)));
+    click(&mut h, "プロコン2 を探して登録");
+    wait_for(&mut h, "探している", |h| {
+        h.query_by_label("プロコン2 を探しています…").is_some()
+    });
+    h.get_by_label_contains("HOME ボタンを押してください");
+    click(&mut h, "中止");
+    wait_for(&mut h, "やめる", |h| {
+        h.query_by_label("未接続").is_some()
+    });
+    h.get_by_label("プロコン2 を探して登録");
+
+    session::fake_controller()
+        .save(&files::wake_path(&fx.dir))
+        .unwrap();
+    // つなぎに行って返事が無いときに、その場で起こす
+    click(&mut h, "接続");
+    wait_for(&mut h, "つなぎに行く", |h| {
+        h.query_by_label("Switch へ接続しています…").is_some()
+    });
+    click(&mut h, "切断");
+    wait_for(&mut h, "切断される", |h| {
+        h.query_by_label("未接続").is_some()
+    });
+    click(&mut h, "接続");
+    wait_for(&mut h, "起こせる", |h| {
+        h.query_by_label("スリープから起こす").is_some()
+    });
+    click(&mut h, "スリープから起こす");
+    wait_for(&mut h, "起こしている", |h| {
+        h.query_by_label("Switch 2 を起こしています…").is_some()
+    });
+    click(&mut h, "切断");
+    wait_for(&mut h, "切断される", |h| {
+        h.query_by_label("未接続").is_some()
+    });
+    h.state_mut().shutdown();
 }
 
 #[test]

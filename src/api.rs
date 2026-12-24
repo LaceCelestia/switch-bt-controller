@@ -4,6 +4,8 @@
 //! 操作の名前と引数:
 //!   status      今の状態と、次にやること
 //!   connect     接続を始める         { "mode": "auto" | "pair", "wait_ms": 認識されるまで待つ長さ }
+//!   wake        スリープ中の Switch 2 を起こしてからつなぐ
+//!                                    { "unlock": true にするとロック画面を閉じる A も押す, "wait_ms": connect と同じ }
 //!   disconnect  切断する
 //!   press       ボタンを押して離す   { "buttons": "a" | ["l", "r"], "duration_ms": 100 }
 //!   hold        押しっぱなしにする   { "buttons": ... }
@@ -24,6 +26,7 @@ use crate::console::{self, TAP_MS, parse_script, total_wait_ms};
 use crate::engine::{Phase, Start};
 use crate::procon::{Buttons, Kind};
 use crate::service::{Service, Snapshot};
+use crate::wake::Outcome;
 
 /// 応答に入れるプログラムの名前 (同じポートで別のプログラムが動いていないかの確認に使う)。
 pub const APP: &str = "switch-bt-controller";
@@ -34,6 +37,7 @@ pub const DEFAULT_PORT: u16 = 39715;
 pub const METHODS: &[(&str, &str)] = &[
     ("status", "今の状態と、次にやることを返す"),
     ("connect", "Switch への接続を始める"),
+    ("wake", "スリープ中の Switch 2 を起こして、接続する"),
     ("disconnect", "切断する"),
     ("press", "ボタンを押して離す"),
     ("hold", "ボタンを押しっぱなしにする"),
@@ -78,6 +82,7 @@ pub fn call(service: &Arc<Service>, method: &str, params: &Value) -> ApiResult {
     match method {
         "status" => Ok(status(service)),
         "connect" => connect(service, params),
+        "wake" => wake(service, params),
         "disconnect" => disconnect(service),
         "press" => press(service, params),
         "hold" => hold(service, params),
@@ -355,26 +360,51 @@ fn connect(service: &Arc<Service>, params: &Map<String, Value>) -> ApiResult {
             ));
         }
     };
-    let wait = millis(params, "wait_ms", 300_000)?.unwrap_or(0);
+    let wait = wait_ms(params)?;
     service.note(if start == Start::Pair {
         "connect (pair)"
     } else {
         "connect"
     });
-    // 切断の途中なら、止まるのを待ってから始める
-    let mut snapshot = service.snapshot();
-    if snapshot.stopping {
-        snapshot = wait_idle(service, Duration::from_secs(3));
-    }
-    if snapshot.status.is_none() {
+    if settled(service).status.is_none() {
         service.connect(start).map_err(failed)?;
     } else if start == Start::Pair {
         return Err(failed(
             "すでに接続しているか、接続の途中です。ペアリングし直すときは、先に disconnect を呼んでください",
         ));
     }
+    wait_connected(service, wait)
+}
+
+/// スリープ中の Switch 2 を起こして、つなぐ。もうつながっていれば何もしない。
+fn wake(service: &Arc<Service>, params: &Map<String, Value>) -> ApiResult {
+    let unlock = flag(params, "unlock")?.unwrap_or(false);
+    let wait = wait_ms(params)?;
+    service.note("wake");
+    settled(service);
+    service.wake(unlock).map_err(failed)?;
+    wait_connected(service, wait)
+}
+
+/// 認識されるまで待つ長さ。
+fn wait_ms(params: &Map<String, Value>) -> Result<Duration, ApiError> {
+    let wait = millis(params, "wait_ms", 300_000)?.unwrap_or(0);
+    Ok(Duration::from_millis(wait))
+}
+
+/// 切断の途中なら、止まるのを待つ。
+fn settled(service: &Service) -> Snapshot {
+    let snapshot = service.snapshot();
+    if snapshot.stopping {
+        return wait_idle(service, Duration::from_secs(5));
+    }
+    snapshot
+}
+
+/// 接続を始めたあと、認識されるまで `wait` を上限に待って、状態を返す。
+fn wait_connected(service: &Service, wait: Duration) -> ApiResult {
     // ドングルを開けないといった失敗はすぐ分かるので、少しだけ様子を見てから返す
-    let deadline = Instant::now() + Duration::from_millis(wait.max(400));
+    let deadline = Instant::now() + wait.max(Duration::from_millis(400));
     loop {
         let snapshot = service.snapshot();
         if snapshot.status.is_none() {
@@ -393,7 +423,7 @@ fn connect(service: &Arc<Service>, params: &Map<String, Value>) -> ApiResult {
 fn disconnect(service: &Arc<Service>) -> ApiResult {
     service.note("disconnect");
     if service.disconnect() {
-        wait_idle(service, Duration::from_secs(3));
+        wait_idle(service, Duration::from_secs(5));
     }
     Ok(status(service))
 }
@@ -409,7 +439,10 @@ pub fn next_step(snapshot: &Snapshot) -> String {
         if let Some(problem) = snapshot.device_problem() {
             return format!("{problem} (人の手が必要です)");
         }
-        return if snapshot.paired {
+        return if snapshot.can_wake() {
+            "connect を呼ぶと、前回ペアリングした Switch へつなぎます。Switch 2 がスリープしているときは、代わりに wake を呼ぶと、起こしてからつなぎます"
+                .to_string()
+        } else if snapshot.paired {
             "connect を呼ぶと、前回ペアリングした Switch へつなぎます。Switch の電源を入れておいてください"
                 .to_string()
         } else {
@@ -423,10 +456,21 @@ pub fn next_step(snapshot: &Snapshot) -> String {
         Phase::Pairing => format!(
             "Switch からの接続を待っています。人に頼んで、{CHANGE_GRIP}を開いてもらってください。開くと自動でつながります"
         ),
-        Phase::Connecting => {
-            "Switch へ接続しています。つながらないときは、Switch の電源が入っていて近くにあるかを人に確かめてもらってください。それでも駄目なら disconnect してから connect を mode=pair で呼び、ペアリングし直します"
+        Phase::Waking => {
+            "Switch 2 を起こしています。数秒待って status を確かめてください".to_string()
+        }
+        Phase::Searching => {
+            "起こすときに信号をまねるコントローラーを探しています。人に頼んで、Switch 2 をスリープにしてから、プロコン2 をドングルの近くに置いて HOME ボタンを押してもらってください"
                 .to_string()
         }
+        Phase::Connecting => format!(
+            "Switch へ接続しています。{}つながらないときは、Switch の電源が入っていて近くにあるかを人に確かめてもらってください。それでも駄目なら disconnect してから connect を mode=pair で呼び、ペアリングし直します",
+            if snapshot.can_wake() && status.wake.is_none() {
+                "Switch 2 がスリープしているなら、wake を呼ぶと起こせます。"
+            } else {
+                ""
+            }
+        ),
         Phase::Handshake => "Switch とやり取りしています。少し待って status を確かめてください".to_string(),
         Phase::Ready { .. } if status.registering => match snapshot.kind {
             Kind::Pro => {
@@ -474,6 +518,16 @@ pub fn status(service: &Service) -> Value {
         "player": player,
         "registering": snapshot.registering(),
         "paired": snapshot.paired,
+        // スリープ中の Switch 2 を起こす機能 (コントローラーのアドレスは出さない)
+        "wake": {
+            "available": snapshot.can_wake(),
+            "controller": snapshot.wake_controller.map(|c| c.product_name()),
+            // 今の接続の前に起こしたときの、Switch 2 の反応
+            "result": snapshot.status.as_ref().and_then(|s| s.wake).map(|o| match o {
+                Outcome::Answered => "answered",
+                Outcome::NoAnswer => "no_answer",
+            }),
+        },
         "error": snapshot.error,
         "dongle": {
             "selected": snapshot.device.map(id),
@@ -511,6 +565,8 @@ switch-bt-controller: この PC を Nintendo Switch の {name} として動か�
   1. status で今の状態を確かめる。next_step に、次にやることが書いてある。
   2. state が idle なら connect を呼ぶ。初めての接続では、人が Switch の
      「コントローラー」→「持ちかた/順番を変える」の画面を開いておく必要がある。
+     Switch 2 がスリープしているときは、connect の代わりに wake を呼ぶと、起こしてからつなぐ
+     (status の wake.available が true のとき。false なら、人がプロコン2 を登録する必要がある)。
   3. state が ready になったら操作できる。registering が true の間は登録の画面にいるので、
      next_step のとおりにボタンを押して画面を閉じる。
   4. press / hold / release / stick で 1 つずつ操作するか、run でスクリプトをまとめて実行する。
@@ -520,6 +576,7 @@ switch-bt-controller: この PC を Nintendo Switch の {name} として動か�
 操作:
   status
   connect     mode: \"auto\" (既定) か \"pair\" (ペアリングし直す)、wait_ms: 認識されるまで待つ長さ
+  wake        unlock: true にすると、起きたあと A を 1 回押してロック画面を閉じる、wait_ms: 認識されるまで待つ長さ
   disconnect
   press       buttons: \"a\" や [\"l\", \"r\"] (同時押し)、duration_ms: 押している長さ (既定 100)
   hold        buttons
@@ -710,6 +767,43 @@ mod tests {
                 .unwrap()
                 .contains("press")
         );
+    }
+
+    #[test]
+    fn a_sleeping_console_is_woken_before_connecting() {
+        let rig = Rig::new("api-wake", vec![dongle()]);
+        rig.pair();
+        let s = ok(&rig, "status", json!({}));
+        assert_eq!(s["wake"]["available"], false);
+        assert_eq!(s["wake"]["controller"], Value::Null);
+        assert!(!s["next_step"].as_str().unwrap().contains("wake"));
+        let e = err(&rig, "wake", json!({}));
+        assert_eq!(e.code, "failed");
+        assert!(e.message.contains("wake-setup"), "{}", e.message);
+        assert_eq!(
+            err(&rig, "wake", json!({ "unlock": 1 })).code,
+            "bad_request"
+        );
+
+        let controller = crate::session::fake_controller();
+        rig.service.set_wake_controller(Some(controller)).unwrap();
+        let s = ok(&rig, "status", json!({}));
+        assert_eq!(s["wake"]["available"], true);
+        assert_eq!(s["wake"]["controller"], "プロコン2");
+        assert!(s["next_step"].as_str().unwrap().contains("wake"));
+
+        let s = ok(&rig, "wake", json!({ "unlock": true, "wait_ms": 10000 }));
+        assert_eq!(s["state"], "ready");
+        assert_eq!(s["wake"]["result"], "answered");
+        assert_eq!(rig.service.activity().last.unwrap().1, "wake");
+        // もう一度呼んでも困らない
+        assert_eq!(ok(&rig, "wake", json!({}))["state"], "ready");
+        // アドレスは応答に出さない (AI のやり取りの記録などに残らないように)
+        let text = s.to_string();
+        for address in ["11:22:33", "98:B6:E9", "00:1A:7D"] {
+            assert!(!text.contains(address), "{text}");
+        }
+        assert!(help(Kind::Pro).contains("wake"));
     }
 
     #[test]

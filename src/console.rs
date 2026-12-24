@@ -76,6 +76,10 @@ pub enum Action {
     Wait(u64),
     /// Switch にコントローラーとして認識されるまで待つ
     WaitReady,
+    /// スリープ中の Switch 2 を起こしてから、つなぎ直す
+    Wake {
+        unlock: bool,
+    },
     Status,
     /// 操作モード (キーボードとゲームパッドの入力をそのまま送る)
     Play,
@@ -108,6 +112,7 @@ pub fn help_text(kind: Kind) -> String {
       時間を付けるとその後に中心へ戻す
   wait <ミリ秒>
   waitready               Switch に認識されるまで待つ (スクリプトの先頭用)
+  wake [unlock]           スリープ中の Switch 2 を起こしてつなぐ (unlock: ロック画面を閉じる A も押す)
   repeat <回数> <コマンド>
   run <ファイル>          ファイルの各行を順に実行 (# 以降はコメント)
   play                    操作モード: キーボードとゲームパッドでそのまま操作する (Esc で戻る)
@@ -185,6 +190,7 @@ fn console_only(action: &Action) -> Option<&'static str> {
         | Action::Stick { .. }
         | Action::Wait(_)
         | Action::WaitReady => None,
+        Action::Wake { .. } => Some("wake"),
         Action::Status => Some("status"),
         Action::Play => Some("play"),
         Action::ShowMap => Some("map"),
@@ -296,6 +302,13 @@ fn parse_command(
             Ok(vec![Action::Assign(targets)])
         }
         "waitready" => Ok(vec![Action::WaitReady]),
+        "wake" => match args {
+            [] => Ok(vec![Action::Wake { unlock: false }]),
+            [word] if word.eq_ignore_ascii_case("unlock") => {
+                Ok(vec![Action::Wake { unlock: true }])
+            }
+            _ => Err("使い方: wake [unlock]".into()),
+        },
         "wait" | "sleep" => {
             let t = args.first().ok_or("使い方: wait <ミリ秒>")?;
             let ms = parse_ms(t)
@@ -445,6 +458,7 @@ pub fn execute(actions: &[Action], tx: &Sender<Msg>, ctx: &mut Ctx) -> bool {
                 }
                 true
             }
+            Action::Wake { unlock } => send(ConsoleMsg::Wake { unlock: *unlock }),
             Action::Status => send(ConsoleMsg::Status),
             Action::Play => play::play(&ctx.mapping, kind, tx),
             Action::ShowMap => {
@@ -650,7 +664,7 @@ mod tests {
         assert_eq!(parse_script("", kind).unwrap(), vec![]);
         // 人がコンソールで使うためのコマンドと、ファイルを読む run は受け付けない
         for cmd in [
-            "play", "assign a", "inputs", "map", "status", "help", "quit",
+            "play", "assign a", "inputs", "map", "wake", "status", "help", "quit",
         ] {
             let e = parse_script(cmd, kind).unwrap_err();
             assert!(e.contains("スクリプトでは使えません"), "{cmd}: {e}");
@@ -745,7 +759,16 @@ mod tests {
             parse_line("waitready; play", kind).unwrap(),
             vec![Action::WaitReady, Action::Play]
         );
-        for cmd in ["play", "map", "assign", "inputs"] {
+        assert_eq!(
+            parse_line("wake; waitready", kind).unwrap(),
+            vec![Action::Wake { unlock: false }, Action::WaitReady]
+        );
+        assert_eq!(
+            parse_line("wake unlock", kind).unwrap(),
+            vec![Action::Wake { unlock: true }]
+        );
+        assert!(parse_line("wake now", kind).is_err());
+        for cmd in ["play", "map", "assign", "inputs", "wake"] {
             assert!(help_text(kind).contains(cmd));
         }
     }

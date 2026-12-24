@@ -14,6 +14,7 @@ use switch_bt_controller::mapping::{Mapping, Target};
 use switch_bt_controller::msg::Msg;
 use switch_bt_controller::procon::Kind;
 use switch_bt_controller::service::{self, Service};
+use switch_bt_controller::storage::WakeController;
 use switch_bt_controller::{api, console, files, http, logger, mcp, mixer, play, session, usb};
 
 const USAGE: &str = "\
@@ -26,6 +27,11 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
   (省略)    ペアリング済みなら再接続、まだならペアリング待ち受け
   pair      ペアリングし直す (Switch の「持ちかた/順番を変える」画面で待ち受け)
   connect   ペアリング済みの Switch へ再接続する
+  wake      スリープ中の Switch 2 を起こしてから、つなぐ (先に wake-setup が必要。
+            --unlock を付けると、起きたあと A を 1 回押してロック画面を閉じる)
+  wake-setup [アドレス]  起こすときに信号をまねるコントローラー (Switch 2 に登録してある
+            プロコン2) を登録する。アドレスを省略すると、信号を受信して探す (Switch 2 を
+            スリープにしてから、プロコン2 の HOME を押す)。wake-setup clear で登録を消す
   list      使えそうな USB Bluetooth ドングルを一覧表示する
   map       キーボードとゲームパッドの割り当てを表示する。割り当てファイルが無ければ既定の内容で作る
   assign [操作...]  割り当てを変える。操作ごとに使いたいキーやパッドのボタンを押して選ぶ
@@ -36,7 +42,7 @@ switch-bt-controller - Switch を Bluetooth の Pro Controller / Joy-Con とし�
 
 AI や外部ツールから操作するためのコマンド (詳しくは docs/ai.md):
   serve     画面無しで起動し、ローカル API (http://127.0.0.1:39715/) からの操作を受け付ける
-            (serve pair でペアリングし直すところから始める)
+            (serve pair でペアリングし直すところから、serve wake で起こすところから始める)
   mcp       MCP サーバーとして動く。AI アプリ (Claude Desktop や Claude Code など) の設定に登録して使う
   send スクリプト    起動中の画面付き版 (「AI・外部ツールからの操作」がオン) か serve に、
             スクリプトを送って実行する (例: send \"l r; wait 500; a\")。省略すると標準入力から読む
@@ -56,6 +62,8 @@ AI や外部ツールから操作するためのコマンド (詳しくは docs/
   --fw-config PATH      Realtek 用設定ファイル (既定: firmware\\rtl8761bu_config.bin)
   --pairing-file PATH   ペアリング情報の保存先 (既定: exe と同じ場所の pairing.txt。
                         Joy-Con は pairing-joycon-l.txt / pairing-joycon-r.txt)
+  --wake-file PATH      wake-setup で登録したコントローラーの保存先
+                        (既定: exe と同じ場所の wake-controller.txt)
   --log PATH            詳細ログの出力先 (既定: exe と同じ場所の switch-bt-controller.log。
                         Joy-Con は switch-bt-controller-joycon-l.log など)
   --no-log              詳細ログをファイルに書かない
@@ -70,6 +78,8 @@ enum Cmd {
     Auto,
     Pair,
     Connect,
+    Wake,
+    WakeSetup,
     List,
     Map,
     Assign,
@@ -89,18 +99,23 @@ struct Args {
     map_file: Option<PathBuf>,
     /// assign コマンドの対象
     targets: Vec<String>,
-    /// send / call コマンドに続けて書いた言葉
+    /// send / call コマンドに続けて書いた言葉、wake-setup に続けて書いたアドレスなど
     words: Vec<String>,
     port: u16,
     no_connect: bool,
     /// serve: ペアリングし直すところから始める
     pair: bool,
+    /// serve: スリープ中の Switch 2 を起こすところから始める
+    wake: bool,
+    /// 起こしてつないだあと、A を 1 回押してロック画面を閉じる
+    unlock: bool,
     /// ドングルも Switch も使わず、接続の進み方だけをまねる (動作確認用)
     fake_engine: bool,
     device: Option<(u16, u16)>,
     fw: Option<PathBuf>,
     fw_config: Option<PathBuf>,
     pairing_file: Option<PathBuf>,
+    wake_file: Option<PathBuf>,
     log_file: Option<PathBuf>,
     no_log: bool,
     verbose: u8,
@@ -122,11 +137,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
         port: api::DEFAULT_PORT,
         no_connect: false,
         pair: false,
+        wake: false,
+        unlock: false,
         fake_engine: false,
         device: None,
         fw: None,
         fw_config: None,
         pairing_file: None,
+        wake_file: None,
         log_file: None,
         no_log: false,
         verbose: 0,
@@ -139,11 +157,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
                 a.words.push(other.to_string())
             }
             "serve" => {
-                // 「pair serve」の順でも、ペアリングし直すところから始める
+                // 「pair serve」や「wake serve」の順でも同じ
                 a.pair |= a.cmd == Cmd::Pair;
+                a.wake |= a.cmd == Cmd::Wake;
                 a.cmd = Cmd::Serve;
             }
             "pair" if a.cmd == Cmd::Serve => a.pair = true,
+            "wake" if a.cmd == Cmd::Serve => a.wake = true,
             "mcp" => a.cmd = Cmd::Mcp,
             "send" => a.cmd = Cmd::Send,
             "call" => a.cmd = Cmd::Call,
@@ -157,6 +177,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--fake-engine" => a.fake_engine = true,
             "pair" => a.cmd = Cmd::Pair,
             "connect" | "reconnect" => a.cmd = Cmd::Connect,
+            "wake" => a.cmd = Cmd::Wake,
+            "wake-setup" => a.cmd = Cmd::WakeSetup,
+            "--unlock" => a.unlock = true,
             "list" => a.cmd = Cmd::List,
             "map" | "mapping" => a.cmd = Cmd::Map,
             "assign" => a.cmd = Cmd::Assign,
@@ -180,6 +203,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--fw" => a.fw = Some(value("--fw")?.into()),
             "--fw-config" => a.fw_config = Some(value("--fw-config")?.into()),
             "--pairing-file" => a.pairing_file = Some(value("--pairing-file")?.into()),
+            "--wake-file" => a.wake_file = Some(value("--wake-file")?.into()),
             "--log" => a.log_file = Some(value("--log")?.into()),
             "--no-log" => a.no_log = true,
             "-v" | "--verbose" => a.verbose += 1,
@@ -188,17 +212,26 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             other if a.cmd == Cmd::Assign && !other.starts_with('-') => {
                 a.targets.push(other.to_string())
             }
+            // wake-setup の後ろは、コントローラーのアドレスか clear
+            other if a.cmd == Cmd::WakeSetup && !other.starts_with('-') && a.words.is_empty() => {
+                a.words.push(other.to_string())
+            }
             other => bail!("不明な引数: {other}\n\n{USAGE}"),
         }
     }
     Ok(a)
 }
 
+/// 終了を頼まれてから、片付けを待つ長さの上限。先に終わればそこで終了する。
+/// 起こしている途中なら、ドングルを元のアドレスに戻すのに 1 秒ほど掛かる。
+/// Windows は、ウィンドウを閉じてから約 5 秒でプロセスを止める。
+#[cfg(windows)]
+const CLEANUP_TIME: Duration = Duration::from_millis(4800);
+
 /// Ctrl+C やウィンドウを閉じる操作でも、切断とリセットを済ませてから終了する。
 #[cfg(windows)]
 fn install_ctrl_handler(tx: mpsc::Sender<Msg>) {
     use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
 
     use switch_bt_controller::msg::ConsoleMsg;
 
@@ -214,7 +247,7 @@ fn install_ctrl_handler(tx: mpsc::Sender<Msg>) {
         if let Some(tx) = TX.get() {
             let _ = tx.lock().unwrap().send(Msg::Console(ConsoleMsg::Quit));
             // メインスレッドが片付ける時間を待つ (戻るとプロセスが終了させられる場合がある)
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(CLEANUP_TIME);
         }
         1
     }
@@ -320,7 +353,7 @@ fn quit_flag() -> Arc<AtomicBool> {
         if let Some(flag) = FLAG.get() {
             flag.store(true, Ordering::SeqCst);
             // メインスレッドが片付ける時間を待つ (戻るとプロセスが終了させられる場合がある)
-            std::thread::sleep(Duration::from_millis(2500));
+            std::thread::sleep(CLEANUP_TIME);
         }
         1
     }
@@ -343,6 +376,7 @@ fn headless_service(args: &Args) -> Arc<Service> {
     config.fw = args.fw.clone();
     config.fw_config = args.fw_config.clone();
     config.pairing_file = args.pairing_file.clone();
+    config.wake_file = args.wake_file.clone();
     config.local_input = false;
     if args.fake_engine {
         Service::new(
@@ -390,8 +424,12 @@ fn serve(args: Args) -> Result<()> {
         server.port()
     );
     if !args.no_connect {
-        let start = if args.pair { Start::Pair } else { Start::Auto };
-        if let Err(e) = service.connect(start) {
+        let started = if args.wake {
+            service.wake(args.unlock)
+        } else {
+            service.connect(if args.pair { Start::Pair } else { Start::Auto })
+        };
+        if let Err(e) = started {
             log::warn!("{e}");
             log::info!("準備ができたら、API の connect で接続を始められます");
         }
@@ -513,47 +551,76 @@ fn send(args: &Args) -> Result<()> {
     }
 }
 
-fn run(args: Args) -> Result<()> {
-    let kind = args.kind;
+/// 接続に使う設定。
+fn engine_options(args: &Args, start: Start) -> engine::Options {
     let base = files::base_dir();
-    // 割り当てファイルの書き間違いは、ドングルに触る前に知らせる
-    let (mapping, map_path, _) = load_mapping(&args)?;
-    let log_path = (!args.no_log).then(|| {
-        args.log_file
-            .clone()
-            .unwrap_or_else(|| files::log_path(&base, kind))
-    });
-    let level = match args.verbose {
-        0 => log::LevelFilter::Info,
-        1 => log::LevelFilter::Debug,
-        _ => log::LevelFilter::Trace,
-    };
-    logger::init(level, log_path.as_deref());
-    log::debug!("switch-bt-controller {}", env!("CARGO_PKG_VERSION"));
-
-    let (tx, rx) = mpsc::channel();
-    let opts = engine::Options {
-        kind,
+    let or = |path: &Option<PathBuf>, default: PathBuf| path.clone().unwrap_or(default);
+    engine::Options {
+        kind: args.kind,
         device: args.device,
-        fw: args.fw,
-        fw_config: args.fw_config,
-        pairing_file: args
-            .pairing_file
-            .unwrap_or_else(|| files::pairing_path(&base, kind)),
-        start: match args.cmd {
-            Cmd::Pair => Start::Pair,
-            Cmd::Connect => Start::Connect,
-            _ => Start::Auto,
-        },
+        fw: args.fw.clone(),
+        fw_config: args.fw_config.clone(),
+        pairing_file: or(&args.pairing_file, files::pairing_path(&base, args.kind)),
+        wake_file: or(&args.wake_file, files::wake_path(&base)),
+        start,
         hints: if args.play {
             Hints::PlayMode
         } else {
             Hints::Commands
         },
+    }
+}
+
+/// wake-setup コマンド: 起こすときに信号をまねるコントローラーを登録する。
+fn wake_setup(args: &Args) -> Result<()> {
+    let opts = engine_options(args, Start::FindController);
+    match args.words.first().map(String::as_str) {
+        None => {
+            init_log(args, files::log_path(&files::base_dir(), args.kind));
+            let (tx, rx) = mpsc::channel();
+            install_ctrl_handler(tx.clone());
+            engine::find_controller(&opts, tx, &rx, None)?;
+            log::logger().flush();
+        }
+        Some("clear") => {
+            match std::fs::remove_file(&opts.wake_file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    bail!("{} を消せません: {e}", opts.wake_file.display())
+                }
+                _ => {}
+            }
+            println!("登録を消しました");
+        }
+        Some(address) => {
+            let controller = WakeController::from_address(address).ok_or_else(|| {
+                anyhow!("アドレスは 11:22:33:44:55:66 の形で指定してください: {address}")
+            })?;
+            controller.save(&opts.wake_file)?;
+            println!("{} を登録しました", controller.label());
+        }
+    }
+    Ok(())
+}
+
+fn run(args: Args) -> Result<()> {
+    let kind = args.kind;
+    // 割り当てファイルの書き間違いは、ドングルに触る前に知らせる
+    let (mapping, map_path, _) = load_mapping(&args)?;
+    init_log(&args, files::log_path(&files::base_dir(), kind));
+
+    let (tx, rx) = mpsc::channel();
+    let start = match args.cmd {
+        Cmd::Pair => Start::Pair,
+        Cmd::Connect => Start::Connect,
+        Cmd::Wake => Start::Wake {
+            unlock: args.unlock,
+        },
+        _ => Start::Auto,
     };
-    let mut engine = Engine::start(opts, tx.clone(), &rx)?;
-    engine::raise_timer_resolution();
+    // 起こしている途中で終了を頼まれても、ドングルを元に戻してから終わる
     install_ctrl_handler(tx.clone());
+    let engine = Engine::start(engine_options(&args, start), tx.clone(), &rx, None)?;
+    engine::raise_timer_resolution();
     let ctx = console::Ctx {
         kind,
         mapping,
@@ -570,7 +637,6 @@ fn run(args: Args) -> Result<()> {
     }
     let result = engine.run(&rx);
     play::restore_console();
-    engine.shutdown();
     log::logger().flush();
     result
 }
@@ -596,7 +662,8 @@ fn main() {
         Cmd::Mcp => run_mcp(args),
         Cmd::Send => send(&args),
         Cmd::Call => call(&args),
-        _ => run(args),
+        Cmd::WakeSetup => wake_setup(&args),
+        Cmd::Auto | Cmd::Pair | Cmd::Connect | Cmd::Wake => run(args),
     };
     if let Err(e) = result {
         if log::max_level() == log::LevelFilter::Off {
@@ -633,6 +700,32 @@ mod tests {
         // serve を付けなければ、これまでどおりのペアリング
         let a = args("pair");
         assert_eq!((a.cmd, a.pair), (Cmd::Pair, false));
+    }
+
+    #[test]
+    fn waking_commands() {
+        let a = args("wake --unlock");
+        assert_eq!((a.cmd, a.unlock), (Cmd::Wake, true));
+        for line in ["serve wake", "wake serve"] {
+            let a = args(line);
+            assert_eq!((a.cmd, a.wake, a.pair), (Cmd::Serve, true, false), "{line}");
+        }
+        assert!(!args("serve").wake);
+        let a = args("wake-setup --wake-file w.txt");
+        assert_eq!((a.cmd, a.words.len()), (Cmd::WakeSetup, 0));
+        assert_eq!(a.wake_file, Some("w.txt".into()));
+        assert_eq!(
+            args("wake-setup 11:22:33:44:55:66").words,
+            ["11:22:33:44:55:66"]
+        );
+        // 余分な言葉は、書き間違いとして知らせる
+        let extra = "wake-setup clear now"
+            .split_whitespace()
+            .map(str::to_string);
+        assert!(parse(extra).is_err());
+        // API の操作の名前としての wake は、そのまま渡す
+        let a = args("call wake unlock=true");
+        assert_eq!((a.cmd, a.words.len()), (Cmd::Call, 2));
     }
 
     #[test]

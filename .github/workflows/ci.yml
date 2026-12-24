@@ -33,7 +33,7 @@ jobs:
         run: |
           Get-Item target/release/*.exe | ForEach-Object { "{0}: {1:N0} bytes" -f $_.Name, $_.Length }
 
-      # 画面付き版を既定の大きさ (1240x760) で出せるよう、画面を広げておく
+      # 画面付き版を既定の大きさ (1240x910) で出せるよう、画面を広げておく
       - name: Display
         shell: pwsh
         run: |

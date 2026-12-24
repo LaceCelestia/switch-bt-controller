@@ -32,3 +32,6 @@ pub mod storage;
 #[cfg(test)]
 mod tests;
 pub mod usb;
+pub mod wake;
+#[cfg(test)]
+mod wake_tests;

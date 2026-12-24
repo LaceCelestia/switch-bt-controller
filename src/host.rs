@@ -267,6 +267,11 @@ impl Host {
         }
     }
 
+    /// ドングルを取り出す (リンクはそのまま。使い直すときは初期化からやり直す)。
+    pub fn into_transport(self) -> Box<dyn Transport> {
+        self.t
+    }
+
     /// 終了時にドングルをリセットして、リンクや検出可能状態を片付ける。
     pub fn shutdown(&mut self) {
         let _ = self.t.send_command(&hci::command(op::RESET, &[]));

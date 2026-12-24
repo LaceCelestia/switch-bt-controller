@@ -19,6 +19,8 @@ use switch_bt_controller::notify::Notifier;
 use switch_bt_controller::procon::{Buttons, Kind};
 use switch_bt_controller::service::{Config, DeviceEntry, Lister, Service, Snapshot};
 use switch_bt_controller::session::Starter;
+use switch_bt_controller::storage::WakeController;
+use switch_bt_controller::wake::Outcome;
 use switch_bt_controller::{api, http};
 
 use crate::clipboard;
@@ -356,6 +358,10 @@ pub struct GuiApp {
     api_error: Option<String>,
     /// MCP の設定をコピーした時刻 (しばらく「コピーしました」と出す)
     copied: Option<Instant>,
+    /// 起こすときのコントローラーを登録できなかった理由
+    wake_error: Option<String>,
+    /// クリップボードの文字を読む関数 (テストでは差し替える)
+    pub paste: fn() -> Option<String>,
     bell: RepaintBell,
     pub self_test: Option<SelfTest>,
     pub shot: Option<Shot>,
@@ -379,6 +385,8 @@ impl GuiApp {
             api: None,
             api_error: None,
             copied: None,
+            wake_error: None,
+            paste: clipboard::paste,
             bell: RepaintBell::default(),
             self_test: None,
             shot: None,
@@ -496,6 +504,27 @@ impl GuiApp {
         let _ = self.service.connect(start);
     }
 
+    /// スリープ中の Switch 2 を起こして、つなぐ。
+    pub fn wake(&mut self) {
+        if let Err(e) = self.service.wake(self.settings.wake_unlock) {
+            log::warn!("{e}");
+        }
+    }
+
+    /// クリップボードにあるアドレスを、起こすときにまねるコントローラーとして登録する。
+    fn register_copied_address(&mut self) {
+        let controller = (self.paste)()
+            .as_deref()
+            .and_then(WakeController::from_address);
+        self.wake_error = match controller {
+            Some(c) => self.service.set_wake_controller(Some(c)).err(),
+            None => Some(
+                "クリップボードにアドレスがありません。11:22:33:44:55:66 の形のアドレスをコピーしてから押してください。"
+                    .to_string(),
+            ),
+        };
+    }
+
     pub fn disconnect(&mut self) {
         self.service.disconnect();
     }
@@ -605,7 +634,10 @@ impl GuiApp {
             if let Some(problem) = snap.device_problem() {
                 return problem;
             }
-            return if snap.paired {
+            return if snap.can_wake() {
+                "「接続」で、前回の Switch へつなぎます。スリープ中の Switch 2 は、その下のボタンで起こせます。"
+                    .to_string()
+            } else if snap.paired {
                 "「接続」で、前回ペアリングした Switch へつなぎます。Switch の電源を入れておいてください。"
                     .to_string()
             } else {
@@ -619,7 +651,23 @@ impl GuiApp {
             Phase::Starting => {
                 "ドングルにファームウェアを読み込んでいます。数秒かかります。".to_string()
             }
+            Phase::Waking => {
+                "登録したコントローラーの信号を送っています。つながるまで 10 秒ほどかかります。"
+                    .to_string()
+            }
+            Phase::Searching => {
+                "Switch 2 をスリープにしてから、登録してあるプロコン2 をドングルの近くに置いて、HOME ボタンを押してください。見つかると自動で登録します。"
+                    .to_string()
+            }
             Phase::Pairing => CHANGE_GRIP.to_string(),
+            Phase::Connecting if status.wake == Some(Outcome::NoAnswer) => {
+                "起動信号に反応がありませんでした。もう起きているかもしれないので、つなぎに行っています。つながらないときは、ドングルを Switch に近づけてやり直してください。"
+                    .to_string()
+            }
+            Phase::Connecting if status.wake.is_none() && snap.can_wake() => {
+                "Switch の電源が入っていて近くにあるか確認してください。スリープ中の Switch 2 は「スリープから起こす」で起こせます。"
+                    .to_string()
+            }
             Phase::Connecting => {
                 "Switch の電源が入っていて近くにあるか確認してください。つながらないときは、切断して「ペアリングし直す」を試してください。"
                     .to_string()
@@ -653,6 +701,10 @@ impl GuiApp {
                 self.status_card(ui, snap, view);
                 self.connect_buttons(ui, snap);
                 self.controller_card(ui, snap);
+                // 起こす相手は、ペアリング済みの Switch
+                if snap.paired {
+                    self.wake_card(ui, snap);
+                }
                 self.api_card(ui);
                 self.settings_card(ui);
             });
@@ -754,20 +806,36 @@ impl GuiApp {
             if theme::primary_button(ui, "接続", size).clicked() {
                 self.connect(Start::Auto);
             }
-            if snap.paired {
-                let again = egui::Button::new(RichText::new("ペアリングし直す").color(p.weak));
-                if ui
-                    .add_sized([size.x, 30.0], again)
+            if snap.can_wake()
+                && theme::side_button(ui, "スリープから起こして接続", p.text, vec2(size.x, 34.0))
+                    .on_hover_text("スリープ中の Switch 2 を起こしてから、つなぎます")
+                    .clicked()
+            {
+                self.wake();
+            }
+            if snap.paired
+                && theme::side_button(ui, "ペアリングし直す", p.weak, vec2(size.x, 30.0))
                     .on_hover_text(
                         "Switch 側の登録が消えたときや、別の Switch につなぐときに使います",
                     )
                     .clicked()
-                {
-                    self.connect(Start::Pair);
-                }
+            {
+                self.connect(Start::Pair);
             }
         } else {
-            let stop = egui::Button::new(RichText::new("切断").font(bold(15.0)).color(p.text))
+            // つなぎに行って返事が無いときは、その場で起こせる
+            let waiting = snap.phase() == Some(&Phase::Connecting) && !snap.stopping;
+            if waiting
+                && snap.can_wake()
+                && theme::primary_button(ui, "スリープから起こす", size).clicked()
+            {
+                self.wake();
+            }
+            let stop = match snap.phase() {
+                Some(Phase::Searching) => "中止",
+                _ => "切断",
+            };
+            let stop = egui::Button::new(RichText::new(stop).font(bold(15.0)).color(p.text))
                 .corner_radius(9.0)
                 .stroke(Stroke::new(1.0, p.line));
             let clicked = ui
@@ -847,6 +915,66 @@ impl GuiApp {
             }
             if refresh {
                 self.service.refresh_devices();
+            }
+        });
+    }
+
+    /// スリープ中の Switch 2 を起こすための準備。
+    fn wake_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = theme::palette(ui);
+        let idle = snap.status.is_none();
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::caption(ui, "スリープから起こす (Switch 2)");
+            if let Some(controller) = &snap.wake_controller {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(controller.label())
+                            .font(regular(13.5))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let clear = egui::Button::new(RichText::new("登録を消す").small()).small();
+                        if ui.add_enabled(idle, clear).clicked() {
+                            self.wake_error = self.service.set_wake_controller(None).err();
+                        }
+                    });
+                });
+                let mut unlock = self.settings.wake_unlock;
+                if theme::switch_row(ui, &mut unlock, "起こしたあと A を 1 回押して\nロック画面を閉じる")
+                    .changed()
+                {
+                    self.settings.wake_unlock = unlock;
+                    self.save_settings();
+                }
+            } else {
+                theme::text_block(
+                    ui,
+                    "Switch 2 に登録してあるプロコン2 の信号をまねて起こします。最初に 1 回だけ、プロコン2 を登録してください。",
+                    regular(12.5),
+                    p.weak,
+                );
+                ui.add_enabled_ui(idle, |ui| {
+                    let width = ui.available_width();
+                    let find = egui::Button::new("プロコン2 を探して登録");
+                    if ui.add_sized([width, 30.0], find).clicked() {
+                        self.wake_error = self.service.find_controller().err();
+                    }
+                    let paste =
+                        egui::Button::new(RichText::new("コピーしたアドレスで登録").small());
+                    if ui
+                        .add_sized([width, 24.0], paste)
+                        .on_hover_text(
+                            "プロコン2 の Bluetooth アドレスが分かっているときに使います。\nアドレス (例: 11:22:33:44:55:66) をコピーしてから押してください。",
+                        )
+                        .clicked()
+                    {
+                        self.register_copied_address();
+                    }
+                });
+            }
+            if let Some(e) = &self.wake_error {
+                theme::text_block(ui, e, regular(12.5), p.bad);
             }
         });
     }

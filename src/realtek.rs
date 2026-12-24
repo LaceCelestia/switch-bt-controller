@@ -5,6 +5,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::hci::BdAddr;
+
 pub const MANUFACTURER_REALTEK: u16 = 0x005D;
 const EPATCH_SIGNATURE: &[u8; 8] = b"Realtech";
 const EPATCH_SIGNATURE_V2: &[u8; 8] = b"RTBTCore";
@@ -102,6 +104,24 @@ pub fn extract_patch(fw: &[u8], project_id: u8, rom_version: u8) -> Result<Vec<u
     Ok(out)
 }
 
+/// 設定データの目印 (0x8723AB55)
+const CONFIG_SIGNATURE: [u8; 4] = [0x55, 0xAB, 0x23, 0x87];
+/// 設定の項目のうち、Bluetooth アドレス (このチップでの番号)
+const CONFIG_BD_ADDR: u16 = 0x0030;
+
+/// ドングルのアドレスを一時的に変える設定データ。ファームウェアの設定ファイル
+/// (rtl8761bu_config.bin) と同じ形で、パッチの後ろに付けて一緒に書き込む。
+/// 変わるのはチップのメモリの上だけで、ファームウェアを捨てるか電源が切れると元に戻る。
+pub fn address_config(addr: BdAddr) -> Vec<u8> {
+    let mut item = CONFIG_BD_ADDR.to_le_bytes().to_vec();
+    item.push(addr.0.len() as u8);
+    item.extend_from_slice(&addr.0);
+    let mut out = CONFIG_SIGNATURE.to_vec();
+    out.extend_from_slice(&(item.len() as u16).to_le_bytes());
+    out.extend_from_slice(&item);
+    out
+}
+
 /// ダウンロードコマンド (0xFC20) のパラメータ列に分割する。
 /// 各要素は [index, data...]。最後の断片は index の bit7 を立てる。
 pub fn download_fragments(image: &[u8]) -> Vec<Vec<u8>> {
@@ -131,10 +151,10 @@ pub fn download_fragments(image: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample_fw() -> Vec<u8> {
+    pub fn sample_fw() -> Vec<u8> {
         // ヘッダ + パッチ 2 個 (chip id 1, 2) + 拡張セクション
         let mut fw = Vec::new();
         fw.extend_from_slice(EPATCH_SIGNATURE);
@@ -167,6 +187,20 @@ mod tests {
         );
         assert!(extract_patch(&fw, 14, 2).is_err());
         assert!(extract_patch(&fw, 3, 0).is_err());
+    }
+
+    #[test]
+    fn address_config_is_one_item() {
+        let addr = BdAddr::parse("11:22:33:44:55:66").unwrap();
+        assert_eq!(
+            address_config(addr),
+            [
+                0x55, 0xAB, 0x23, 0x87, // 目印
+                0x09, 0x00, // 続きの長さ
+                0x30, 0x00, 0x06, // 項目の番号と長さ
+                0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // アドレス (逆順)
+            ]
+        );
     }
 
     #[test]

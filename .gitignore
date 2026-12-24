@@ -1,5 +1,6 @@
 /target
-pairing.txt
+pairing*.txt
+wake-controller.txt
 *.log
 /firmware/*.bin
 /dist

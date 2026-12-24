@@ -23,7 +23,7 @@ import { StdioClientTransport as StdioV2 } from '@modelcontextprotocol/client/st
 import { Client as ClientV1 } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport as StdioV1 } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const TOOLS = 'status connect disconnect press hold release stick run_script stop';
+const TOOLS = 'status connect wake disconnect press hold release stick run_script stop';
 const MODERN = '2026-07-28';
 
 const exe = path.resolve(process.argv[2] ?? '');
@@ -76,6 +76,8 @@ async function exercise(label, client, transport, expectVersion) {
     // 引数の間違いは、AI が直せるように道具の結果として返る
     check((await call('press', { buttons: ['q'] }, true)).includes('q'), '間違いの説明がありません');
     check((await call('disconnect', {})).includes('"state": "idle"'), '切断できません');
+    // ペアリングもコントローラーの登録もしていないので、起こすのは断られて、何をすればよいかが返る
+    check((await call('wake', { wait_seconds: 5 }, true)).includes('ペアリング'), '起こせない理由がありません');
     console.log(`ok: ${label} (${version ?? '版は不明'})`);
   } finally {
     await client.close();

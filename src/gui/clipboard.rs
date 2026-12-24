@@ -1,4 +1,4 @@
-//! クリップボードへの文字のコピー。
+//! クリップボードとの文字のやり取り。
 
 /// text をクリップボードに入れる。入れられたら true。
 #[cfg(windows)]
@@ -65,45 +65,51 @@ pub fn copy(_text: &str) -> bool {
     false
 }
 
-#[cfg(all(test, windows))]
-mod tests {
+/// クリップボードの文字を読む。文字が入っていなければ None。
+#[cfg(windows)]
+pub fn paste() -> Option<String> {
     use std::ffi::c_void;
 
-    /// クリップボードの文字を読む。
-    fn read() -> Option<String> {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn OpenClipboard(owner: *mut c_void) -> i32;
-            fn GetClipboardData(format: u32) -> *mut c_void;
-            fn CloseClipboard() -> i32;
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalLock(memory: *mut c_void) -> *mut c_void;
-            fn GlobalUnlock(memory: *mut c_void) -> i32;
-        }
-        const CF_UNICODETEXT: u32 = 13;
-        unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return None;
-            }
-            let mut text = None;
-            let memory = GetClipboardData(CF_UNICODETEXT);
-            if !memory.is_null() {
-                let from = GlobalLock(memory).cast::<u16>();
-                if !from.is_null() {
-                    let len = (0..).take_while(|&i| *from.add(i) != 0).count();
-                    text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
-                        from, len,
-                    )));
-                    GlobalUnlock(memory);
-                }
-            }
-            CloseClipboard();
-            text
-        }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(memory: *mut c_void) -> i32;
+        fn GlobalSize(memory: *mut c_void) -> usize;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut text = None;
+        let memory = GetClipboardData(CF_UNICODETEXT);
+        if !memory.is_null() {
+            let from = GlobalLock(memory).cast::<u16>();
+            if !from.is_null() {
+                let all = std::slice::from_raw_parts(from, GlobalSize(memory) / 2);
+                let len = all.iter().position(|c| *c == 0).unwrap_or(all.len());
+                text = Some(String::from_utf16_lossy(&all[..len]));
+                GlobalUnlock(memory);
+            }
+        }
+        CloseClipboard();
+        text
+    }
+}
 
+#[cfg(not(windows))]
+pub fn paste() -> Option<String> {
+    None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
     /// コピーした文字が、そのままクリップボードから読める。
     /// 開発中の PC でクリップボードの中身を消してしまわないよう、CI でだけ実行する。
     #[test]
@@ -117,6 +123,6 @@ mod tests {
         let text =
             "{\n  \"mcpServers\": { \"名前\": \"D:\\\\フォルダ\\\\switch-bt-controller.exe\" }\n}";
         assert!(super::copy(text), "クリップボードに入れられません");
-        assert_eq!(read().as_deref(), Some(text));
+        assert_eq!(super::paste().as_deref(), Some(text));
     }
 }

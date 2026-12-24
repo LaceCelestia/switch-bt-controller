@@ -29,6 +29,11 @@ pub fn pairing_path(base: &Path, kind: Kind) -> PathBuf {
     base.join(format!("pairing{}.txt", suffix(kind)))
 }
 
+/// スリープから起こすときにまねるコントローラーの、既定の保存先 (コントローラーの種類によらず 1 つ)。
+pub fn wake_path(base: &Path) -> PathBuf {
+    base.join("wake-controller.txt")
+}
+
 /// 詳細ログの既定の出力先。
 pub fn log_path(base: &Path, kind: Kind) -> PathBuf {
     base.join(format!("switch-bt-controller{}.log", suffix(kind)))
