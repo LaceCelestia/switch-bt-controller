@@ -12,11 +12,10 @@ Switch への接続とボタン操作ができます。入口は 3 つあり、�
 > **AI は Switch の画面を見られません。** このツールが行うのは、入力を Switch へ送ることだけです。
 > 画面の内容に合わせて操作させたいときは、キャプチャーボードの映像を AI に見せるなど、別の手段と組み合わせてください。
 >
-> 実機 (ドングル + Switch) での動作確認は、まだできていません (README の「状態」を参照)。
-> AI 向けの入口も、模擬の接続を相手にした自動テストで確かめた段階です。MCP サーバーは、AI アプリが使う公式の
-> MCP クライアント (TypeScript SDK の 1.32.3 と 2.6.0) からつないで、従来の方式と 2026-07-28 の方式の両方で
-> 全部の操作を確かめています (`scripts/mcp-interop.mjs`)。Claude Desktop などの AI アプリそのものからの操作は、
-> まだ確かめていません。
+> 実機で確かめてあるのは、TP-Link UB500 と Switch 2 の組み合わせでの接続とボタン操作です (README の「状態」を参照)。
+> MCP サーバーは、AI アプリが使う公式の MCP クライアント (TypeScript SDK の 1.32.3 と 2.6.0) を模擬の接続につないで、
+> 従来の方式と 2026-07-28 の方式の両方で確かめています (`scripts/mcp-interop.mjs`)。
+> Claude Desktop などの AI アプリそのものからの操作は、まだ確かめていません。
 
 ## 受付をオンにする
 
@@ -30,6 +29,7 @@ AI や外部ツールからの操作は、**既定ではオフ** です。次の
   ```
   switch-bt-controller serve                 起動してすぐ接続を始める
   switch-bt-controller serve pair            ペアリングし直すところから始める
+  switch-bt-controller serve wake            スリープ中の Switch 2 を起こすところから始める
   switch-bt-controller serve --no-connect    接続は始めず、connect が呼ばれるのを待つ
   ```
 
@@ -54,7 +54,7 @@ MCP サーバー (`mcp`) だけは、受け付けをオンにしていなくて�
 {
   "mcpServers": {
     "switch-bt-controller": {
-      "command": "D:\\Application\\switch-bt-controller-v0.5.0-win64\\switch-bt-controller.exe",
+      "command": "D:\\Application\\switch-bt-controller-v0.6.0-win64\\switch-bt-controller.exe",
       "args": ["mcp"]
     }
   }
@@ -69,7 +69,7 @@ MCP サーバー (`mcp`) だけは、受け付けをオンにしていなくて�
 **Claude Code**: 次のコマンドで登録します ([公式の説明](https://code.claude.com/docs/en/mcp))。
 
 ```
-claude mcp add --transport stdio switch-bt-controller -- "D:\Application\switch-bt-controller-v0.5.0-win64\switch-bt-controller.exe" mcp
+claude mcp add --transport stdio switch-bt-controller -- "D:\Application\switch-bt-controller-v0.6.0-win64\switch-bt-controller.exe" mcp
 ```
 
 登録できたかどうかは `claude mcp list` か、Claude Code の中の `/mcp` で確かめられます。
@@ -86,6 +86,7 @@ claude mcp add --transport stdio switch-bt-controller -- "D:\Application\switch-
 | --- | --- |
 | `status` | 接続の状態、次にやること (`next_step`)、今 Switch へ送っている入力、使えるボタンの名前を返す。最初に呼ぶ |
 | `connect` | 接続を始め、認識されるまで待つ。`mode`: `auto` (既定) / `pair` (ペアリングし直す)、`wait_seconds`: 待つ長さ (既定 20) |
+| `wake` | スリープ中の Switch 2 を起こして、認識されるまで待つ (下の「スリープ中の Switch 2 を起こす」を参照)。`unlock`: `true` にすると、起きたあと A を 1 回押してロック画面を閉じる、`wait_seconds`: 待つ長さ (既定 40) |
 | `disconnect` | 切断する |
 | `press` | ボタンを押して離す。`buttons`: `["a"]` や `["l", "r"]` (同時押し)、`duration_ms`: 押している長さ (既定 100) |
 | `hold` | ボタンを押しっぱなしにする |
@@ -105,6 +106,7 @@ switch-bt-controller send "l r; wait 500; a"          スクリプトを送っ�
 type examples\sample.txt | switch-bt-controller send   ファイルの内容を送る
 switch-bt-controller call status                       状態を JSON で表示する
 switch-bt-controller call connect wait_ms=30000        接続して、認識されるまで最大 30 秒待つ
+switch-bt-controller call wake unlock=true wait_ms=40000   スリープ中の Switch 2 を起こして、ロック画面も閉じる
 switch-bt-controller call press buttons=a duration_ms=500
 switch-bt-controller call stick stick=l direction=up duration_ms=1000
 switch-bt-controller call help                         使い方の説明を表示する
@@ -139,6 +141,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:39715/press -Body '{"buttons": [
 | --- | --- | --- |
 | `status` | (なし) | 今の状態と、次にやること |
 | `connect` | `mode`: `auto` (既定) / `pair`、`wait_ms`: 認識されるまで待つ長さ | 接続を始める |
+| `wake` | `unlock`: `true` にすると、起きたあと A を 1 回押してロック画面を閉じる、`wait_ms`: `connect` と同じ | スリープ中の Switch 2 を起こして、接続する |
 | `disconnect` | (なし) | 切断する |
 | `press` | `buttons`: `"a"` や `["l", "r"]`、`duration_ms` (既定 100) | 押して離す。終わってから応答が返る |
 | `hold` | `buttons` | 押しっぱなしにする |
@@ -156,7 +159,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:39715/press -Body '{"buttons": [
 
 | 項目 | 内容 |
 | --- | --- |
-| `state` | `idle` (未接続) / `starting` / `pairing` (Switch からの接続待ち) / `connecting` / `handshake` / `ready` (操作できる) / `stopping` |
+| `state` | `idle` (未接続) / `starting` / `waking` (Switch 2 を起こしている) / `searching` (まねるプロコン2 を探している) / `pairing` (Switch からの接続待ち) / `connecting` / `handshake` / `ready` (操作できる) / `stopping` |
 | `connected` | 操作できる状態なら `true` |
 | `next_step` | 次にやることの案内 (人の手が必要なことも、ここに書かれます) |
 | `registering` | Switch が「持ちかた/順番を変える」の画面にいる間は `true` |
@@ -165,6 +168,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:39715/press -Body '{"buttons": [
 | `input` | 今 Switch へ送っている入力 (手元の入力と API からの入力を合わせたもの) |
 | `held_by_api` | そのうち、API から押しているもの |
 | `script_running` | スクリプトを実行中なら `true` |
+| `wake` | スリープから起こす機能。`available`: 使えるなら `true`、`controller`: 登録してあるコントローラーの種類、`result`: 今の接続の前に起こしたときの Switch 2 の反応 (`answered` / `no_answer`。起こしていなければ `null`) |
 | `dongle` | 選ばれているドングルと、見つかったドングルの一覧 |
 
 ## スクリプト
@@ -196,6 +200,21 @@ Invoke-RestMethod -Method Post http://127.0.0.1:39715/press -Body '{"buttons": [
 5. 終わったら `disconnect` (つないだままでも構いません)
 
 どの段階でも、`status` の `next_step` に次にやることが書いてあります。
+
+## スリープ中の Switch 2 を起こす
+
+`connect` では、スリープ中の Switch 2 は起きません。代わりに `wake` を呼ぶと、起こしてからつなぎます。
+
+1. 最初に 1 回だけ、人がプロコン2 を登録しておきます (画面付き版の「スリープから起こす」か、`switch-bt-controller wake-setup`。
+   手順、必要なもの、注意は README の「スリープ中の Switch 2 を起こす」にあります)。
+   登録が済むと、`status` の `wake.available` が `true` になります
+2. `wake` を呼びます (`wait_ms` は 40000 くらいにしておくと、つながるまで待ってから返ります)
+3. `state` が `ready` になったら、`press` `stick` `run` で操作します
+
+- 起きたあとは、ロック画面が出ていることがあります。`unlock` を `true` にすると、つながった 2 秒後に A を 1 回だけ押して閉じます。
+  Switch 2 が信号に反応しなかったとき (`wake.result` が `no_answer`。もう起きていたときなど) は、A がゲームに届かないように押しません。
+- もうつながっているときに呼んでも、何も起きません。
+- 応答にもツールの説明にも、機器の Bluetooth アドレスは出ません。
 
 ## 安全のための仕組みと注意
 

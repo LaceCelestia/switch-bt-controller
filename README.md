@@ -6,6 +6,7 @@ Windows の PC を、Bluetooth 接続の **Pro Controller** または **Joy-Con 
 - **画面付き版** (`switch-bt-controller-gui.exe`): ダブルクリックで起動。接続、キーコンフィグ、入力の確認を 1 つのウィンドウで行います
 - **コマンドライン版** (`switch-bt-controller.exe`): コマンドでボタンを押したり、スクリプトで自動操作したりできます
 - **AI や外部ツールから**: MCP サーバー、ローカル API、コマンドのどれからでも、接続とボタン操作ができます ([docs/ai.md](docs/ai.md))
+- **スリープから起こす**: スリープ中の Switch 2 を、PC から起こしてつなげます (TP-Link UB500 などの RTL8761B 系のドングルが必要)
 
 ![画面付き版](docs/gui.png)
 
@@ -14,7 +15,9 @@ Linux 用の [joycontrol](https://github.com/mart1nro/joycontrol) / [NXBT](https
 L2CAP で待ち受ける手段をアプリに公開していないため、**USB Bluetooth ドングルを 1 個まるごと専用にして**
 Windows のスタックから切り離し、HCI・L2CAP・SDP・HID をこのツール自身が話します。
 
-> **状態**: 模擬 Switch を相手にした自動テストは通っていますが、**実機 (ドングル + Switch) ではまだ動作確認できていません**。
+> **状態**: 実機では、**TP-Link UB500 と Switch 2 の組み合わせ** で、つなぎ直しとボタン操作ができることを確かめています。
+> 初代の Switch、ほかのドングル、Joy-Con としての接続は、模擬の Switch を相手にした自動テストまでで、実機ではまだ確かめていません。
+> スリープから起こす機能は、元にした手順で Switch 2 が起きることは確かめてありますが、このツールに組み込んだ形ではまだ実機で試していません。
 > うまくいかないときは、exe と同じ場所にできるログファイル (`switch-bt-controller-gui.log` / `switch-bt-controller.log`) を見れば原因を追えます。
 
 ## 必要なもの
@@ -22,7 +25,7 @@ Windows のスタックから切り離し、HCI・L2CAP・SDP・HID をこのツ
 - Windows 10 / 11 (64bit)
 - このツール専用にする USB Bluetooth ドングル 1 個
   - Bluetooth Classic (BR/EDR) に対応し、Bluetooth 2.1 以降 (Secure Simple Pairing) のもの
-  - **RTL8761B 系** (例: TP-Link UB500 など Bluetooth 5.0 の安価なドングルの多く): 対応。
+  - **RTL8761B 系** (例: TP-Link UB500 など Bluetooth 5.0 の安価なドングルの多く): 対応 (UB500 は実機で確認済み)。
     起動のたびにファームウェアを書き込む必要があり、同梱の `firmware` フォルダのファイルを自動で使います
   - **CSR8510 A10 系** (Bluetooth 4.0): ファームウェア不要でそのまま使えるはずです。
     ただし安価な互換チップ品は動作が不安定なものがあります
@@ -80,6 +83,45 @@ Windows がドングルを 2 台目の Bluetooth として起動し、そのは�
    Switch 側の登録を消したときや、別の Switch につなぐときは **ペアリングし直す** を使います。
 
 **切断** を押すか、ウィンドウを閉じると切断します。
+
+### スリープ中の Switch 2 を起こす
+
+普段の「接続」では、スリープ中の Switch 2 は起きません。このツールは初代の Pro Controller として動くので、
+Switch 2 を起こす信号 (Bluetooth LE) を出さないためです。
+そこで、その Switch 2 に登録してある **プロコン2** (Nintendo Switch 2 Proコントローラー) の「HOME ボタンが押された」という信号をまねて送り、
+起こしてからつなぎます。
+
+![スリープから起こす準備ができた画面](docs/gui-wake.png)
+
+必要なもの:
+
+- **RTL8761B 系のドングル** (確かめてあるのは TP-Link UB500)。信号を送る間だけドングルのアドレスを変えるので、
+  CSR8510 などのドングルでは使えません
+- このツールとペアリング済みの Switch 2
+- その Switch 2 に登録してあるプロコン2
+
+準備 (最初の 1 回だけ):
+
+1. Switch 2 をスリープにします。プロコン2 は、Switch 2 とつながっている間は見つかりません。
+2. 左の「スリープから起こす (Switch 2)」で **プロコン2 を探して登録** を押します (この欄は、ペアリングを済ませると出ます)。
+3. プロコン2 をドングルの近くに置いて、HOME ボタンを押します。「プロコン2 (末尾 55:66)」のように出れば登録できています。
+   - このとき Switch 2 も起きます。続けて試すときは、もう一度スリープにしてください。
+   - プロコン2 の Bluetooth アドレスが分かっているなら、アドレスをコピーして **コピーしたアドレスで登録** を押しても登録できます。
+
+起こすとき:
+
+- **スリープから起こして接続** を押します。信号を送って起こし、そのままつなぎます (10 秒ほどかかります)。
+- **接続** を押したあと、Switch から返事が無い間に出る **スリープから起こす** でも起こせます。
+- 「起こしたあと A を 1 回押してロック画面を閉じる」をオンにすると、つながった 2 秒後に A を 1 回だけ押します。
+  Switch が信号に反応しなかったとき (もう起きていたときなど) は押しません。
+
+注意:
+
+- **信号を送っている数秒の間は、本物のプロコン2 を使わないでください。** 同じアドレスの機器が 2 台あることになります。
+- ドングルのアドレスが変わるのは、信号を送っている間だけです。変わるのはチップのメモリの上だけで、送り終えるか途中で失敗すると、
+  元に戻したことを確かめてから次に進みます。確かめられないときは、ドングルの挿し直しを案内して止まります (挿し直せば元に戻ります)。
+- **プロコン2 と Switch 2 のアドレスは公開しないでください。** 両方が分かると、近くにいる人が本体を起こせてしまいます。
+  アドレスは `wake-controller.txt`、`pairing.txt`、ログファイルに入っています。
 
 ### 操作する
 
@@ -195,6 +237,21 @@ switch-bt-controller
 WinUSB に置き換えたドングルが 1 個だけなら、自動でそれを使います (PC 内蔵の Bluetooth などは無視します)。
 置き換えたドングルが複数あるときは `--device 0BDA:8771` のように USB ID で指定してください。
 
+### スリープ中の Switch 2 を起こす (`wake`)
+
+必要なものと注意は、画面付き版の「スリープ中の Switch 2 を起こす」と同じです。先にペアリングを済ませてください。
+
+```
+switch-bt-controller wake-setup                      プロコン2 を探して登録する (最初の 1 回だけ)
+switch-bt-controller wake-setup 11:22:33:44:55:66    アドレスが分かっているなら、指定して登録する
+switch-bt-controller wake                            起こしてから、つなぐ
+switch-bt-controller wake --unlock                   つないだあと A を 1 回押して、ロック画面も閉じる
+```
+
+- `wake-setup` は、Switch 2 をスリープにしてから実行し、60 秒以内にプロコン2 の HOME ボタンを押してください。
+- 登録した内容は exe と同じ場所の `wake-controller.txt` に保存されます (画面付き版と共通)。`wake-setup clear` で消せます。
+- 接続待ちのプロンプトでも、`wake` (または `wake unlock`) と入力すると起こせます。
+
 ### Joy-Con として使う
 
 `--controller` で種類を選びます (省略時は Pro Controller)。
@@ -305,6 +362,7 @@ pad-deadzone = 20          # スティックの遊び (%)
 | `repeat 10 a; wait 200` | 行の残りを 10 回繰り返す |
 | `run ファイル名` | ファイルの各行を順に実行 (`#` 以降はコメント) |
 | `waitready` | Switch に認識されるまで待つ (スクリプトの先頭用) |
+| `wake` / `wake unlock` | スリープ中の Switch 2 を起こしてつなぐ / 起こしたあと A を 1 回押して、ロック画面も閉じる |
 | `play` | 操作モードに入る (Esc で戻る) |
 | `map` | キーボードとゲームパッドの割り当てを表示 |
 | `assign a b` | 割り当てを押して選び直す (省略時は全操作) |
@@ -322,9 +380,11 @@ type examples\sample.txt | switch-bt-controller
 
 ```
 switch-bt-controller serve                  画面無しで起動し、ローカル API からの操作を受け付ける
+switch-bt-controller serve wake             同じ。スリープ中の Switch 2 を起こすところから始める
 switch-bt-controller mcp                    MCP サーバーとして動く (AI アプリに登録して使う)
 switch-bt-controller send "l r; wait 500; a"   起動中の画面付き版か serve に、スクリプトを送る
 switch-bt-controller call status            起動中の画面付き版か serve の状態を JSON で表示する
+switch-bt-controller call wake              起動中の画面付き版か serve に、Switch 2 を起こしてつながせる
 ```
 
 `send` と `call` は、画面付き版で「AI・外部ツールからの操作を受け付ける」をオンにしているか、`serve` が動いているときに使えます。
@@ -337,10 +397,12 @@ switch-bt-controller call status            起動中の画面付き版か serve
 --play                認識されたらすぐ操作モードに入る
 --map PATH            割り当てファイル (既定: exe と同じ場所の mapping.txt)
 --sideways            Joy-Con 横持ち向けの既定の割り当てにする (割り当てファイルが無いとき)
+--unlock              wake: つないだあと A を 1 回押して、ロック画面を閉じる
 --device VID:PID      使うドングルを指定
 --fw PATH             Realtek 用ファームウェアのパス
 --fw-config PATH      Realtek 用設定ファイルのパス
 --pairing-file PATH   ペアリング情報の保存先
+--wake-file PATH      wake-setup で登録したプロコン2 の保存先
 --log PATH / --no-log 詳細ログの出力先 / 出力しない
 --port N              ローカル API のポート (既定: 39715)
 --no-connect          serve: 起動時には接続を始めない (API の connect で始める)
@@ -364,14 +426,21 @@ switch-bt-controller call status            起動中の画面付き版か serve
 | Switch が見つけてくれない | 「持ちかた/順番を変える」画面を開いたままか。Switch とドングルの距離。USB3 ポートの近くは電波干渉しやすいので延長ケーブルや USB2 ポートを試す |
 | 接続されるがすぐ切れる | ログを確認 (下記) |
 | PC 内蔵の Bluetooth (マウスやイヤホン) が使えなくなった | ドングルを挿したときに内蔵側が止まったままになっている。PC を再起動するか、デバイス マネージャーで内蔵のアダプターを無効 → 有効にする (上の「セットアップ」の注意を参照) |
+| スリープ中の Switch 2 につながらない | 「接続」では起きません。「スリープから起こして接続」(コマンドライン版は `wake`) を使う |
+| 登録するプロコン2 が見つからない | Switch 2 をスリープにしてから探しているか (つながっている間は見つかりません)。プロコン2 をドングルに近づけて、もう一度 HOME を押す |
+| 「起動信号に Switch が反応しませんでした」と出て、起きない | ドングルを Switch 2 に近づける。登録したのが、その Switch 2 に登録してあるプロコン2 か |
+| `ドングルを元のアドレスに戻せたことを確かめられません` | ドングルを抜いて、挿し直す (挿し直せば元に戻ります) |
 | 再接続できない | 「ペアリングし直す」(コマンドライン版は `switch-bt-controller pair`) でペアリングし直す |
 
 毎回の実行内容は exe と同じ場所の **`switch-bt-controller-gui.log`** (コマンドライン版は **`switch-bt-controller.log`**) に、
 HCI パケット単位で記録されます (リンクキーは伏せてあります)。不具合の調査にはこのファイルが一番役に立ちます。
+Switch やコントローラーの Bluetooth アドレスは入っているので、人に見せるときは伏せてください。
 
 ## 制限事項
 
-- 実機未検証です (上記)。
+- 実機で確かめてあるのは、TP-Link UB500 と Switch 2 の組み合わせだけです (上記)。
+- スリープから起こせるのは Switch 2 だけです。RTL8761B 系のドングルと、その Switch 2 に登録してあるプロコン2 が要ります。
+  何時間もスリープしたあとに起きるか、Joy-Con 2 の信号でも起きるかは、確かめていません。
 - 1 プロセスでエミュレートするのは 1 台です (Pro Controller か Joy-Con 1 本)。
 - ジャイロ (6 軸センサー) は静止状態の固定値を返します。モーション操作はできません。
 - 振動、NFC (amiibo)、IR カメラには対応していません。
@@ -382,7 +451,6 @@ HCI パケット単位で記録されます (リンクキーは伏せてあり�
 - 画面付き版の描画には Direct3D 12 を使います。
 - AI や外部ツール向けの入口に、パスワードなどの認証はありません。受け付けている間は、この PC で動くプログラムなら
   どれでも操作できます (待ち受けるのは 127.0.0.1 だけで、既定ではオフです)。
-- Switch 2 では確認していません。
 
 ## 仕組み
 
@@ -397,6 +465,7 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 | `src/session.rs` / `src/mixer.rs` | 接続スレッドと、入力スレッド (キーボード、ゲームパッド、AI からの入力を重ねて Switch へ送る) |
 | `src/api.rs` / `src/http.rs` / `src/mcp.rs` | AI や外部ツール向けの入口。操作の定義、ローカル API (127.0.0.1 のみ)、MCP サーバー |
 | `src/usb.rs` | [nusb](https://crates.io/crates/nusb) による HCI over USB トランスポート (コマンド=control、イベント=interrupt、ACL=bulk) |
+| `src/wake.rs` | スリープ中の Switch 2 を起こす信号の送信、まねるコントローラーの検索、ドングルのアドレスを元に戻す処理 |
 | `src/setup.rs` | ドングルの初期化。デバイス名 (`Pro Controller` / `Joy-Con (L)` / `Joy-Con (R)`) とデバイスクラス `0x002508` (ゲームパッド) を設定 |
 | `src/realtek.rs` | RTL8761B のファームウェアパッチ読み込み (Linux の btrtl と同じ手順) |
 | `src/host.rs` | ACL 接続、SSP (Just Works) ペアリング、L2CAP シグナリング、PSM 1 / 0x11 / 0x13 |
@@ -408,7 +477,7 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
 | `src/play.rs` | 操作モード、入力名の確認、押して選ぶ割り当て (キーはコンソールのキーイベントで取得) |
 | `src/storage.rs` | ペアリング情報の保存 |
 | `src/gui/` | 画面付き版 ([egui](https://github.com/emilk/egui) / eframe)。`app.rs` が画面、`theme.rs` が配色と部品、`pad_view.rs` がコントローラーの図、`fonts.rs` がフォントの読み込み |
-| `src/tests.rs` | 模擬コントローラー + 模擬 Switch を相手にした結合テスト |
+| `src/tests.rs` / `src/wake_tests.rs` | 模擬コントローラー + 模擬 Switch を相手にした結合テスト |
 
 接続の流れ:
 
@@ -416,6 +485,9 @@ Switch  <== Bluetooth Classic ==>  USB ドングル  <== WinUSB (HCI over USB) =
   Switch が L2CAP の PSM 0x11 (HID Control) と 0x13 (HID Interrupt) を開く →
   サブコマンド (デバイス情報、SPI 読み出し、レポートモード、プレイヤーランプ等) に応答 → 15ms ごとに入力レポート 0x30 を送信
 - **再接続時**: こちらから Switch を呼び出し → 保存済みリンクキーで認証・暗号化 → こちらから PSM 0x11, 0x13 を開く → 以下同じ
+- **スリープから起こすとき**: ファームウェアを捨てて (0xFC66)、プロコン2 のアドレスを付けて書き込み直す →
+  Bluetooth LE で「HOME が押された」広告を送る (最長 5 秒) → Switch 2 が LE で接続してきたら 1 秒後に止める →
+  ファームウェアをもう一度捨てて元のアドレスに戻す → いつもどおり初期化して、再接続と同じ手順でつなぐ
 
 ## ビルド
 
@@ -447,7 +519,10 @@ Linux でも動きます (root 権限か udev ルールが必要。カーネル�
 - [dekuNukem/Nintendo_Switch_Reverse_Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering)
 - [mart1nro/joycontrol](https://github.com/mart1nro/joycontrol)
 - [Brikwerk/nxbt](https://github.com/Brikwerk/nxbt)
-- Linux カーネルの `drivers/bluetooth/btrtl.c` (Realtek ファームウェアの読み込み手順)
+- Linux カーネルの `drivers/bluetooth/btrtl.c` (Realtek ファームウェアの読み込みと、捨てる手順)
+- [radxa/rtkbt](https://github.com/radxa/rtkbt) (Realtek の設定データで、アドレスを変える項目)
+- [espp の switch2_pro](https://components.espressif.com/components/espp/switch2_pro) と
+  [tv/switch2-wake-up](https://github.com/tv/switch2-wake-up) (Switch 2 を起こす信号)
 
 配布物の `firmware` フォルダにある `rtl8761bu_fw.bin` / `rtl8761bu_config.bin` は
 [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) から取得した Realtek のファームウェアで、
